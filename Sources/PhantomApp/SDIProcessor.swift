@@ -333,6 +333,35 @@ final class SDIProcessor: NSObject, ObservableObject {
         return ciContext.createCGImage(ci, from: ci.extent)
     }
 
+    /// Average R,G,B (0–255) of a small patch at RELATIVE coords (0–1) in the
+    /// CLEAN incoming SDI frame — before flip / rotate / desqueeze, which are
+    /// display-only. Used for click-to-white-balance on the SDI feed, so the
+    /// camera no longer falls back to a centre-of-frame balance. Returns nil if
+    /// there's no frame yet.
+    func sampleRGB(rx: Double, ry: Double, radius: Int = 18) -> (r: Double, g: Double, b: Double)? {
+        bufferLock.lock(); let pb = latestBuffer; bufferLock.unlock()
+        guard let pb else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        guard w > 2 * radius + 2, h > 2 * radius + 2,
+              let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        let p = base.assumingMemoryBound(to: UInt8.self)   // 32BGRA
+        let cx = Swift.min(Swift.max(Int(rx * Double(w)), radius), w - radius - 1)
+        let cy = Swift.min(Swift.max(Int(ry * Double(h)), radius), h - radius - 1)
+        var sr = 0, sg = 0, sb = 0, n = 0
+        for y in (cy - radius)...(cy + radius) {
+            let row = p + y * stride
+            for x in (cx - radius)...(cx + radius) {
+                let px = row + x * 4
+                sb += Int(px[0]); sg += Int(px[1]); sr += Int(px[2]); n += 1
+            }
+        }
+        guard n > 0 else { return nil }
+        return (Double(sr) / Double(n), Double(sg) / Double(n), Double(sb) / Double(n))
+    }
+
     private func process(_ pixelBuffer: CVPixelBuffer) {
         bufferLock.lock(); latestBuffer = pixelBuffer; bufferLock.unlock()
         // When no monitor tool is active, do NOT build a CGImage every frame —

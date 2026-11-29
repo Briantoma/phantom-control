@@ -3706,26 +3706,49 @@ final class CameraModel: ObservableObject {
     /// the clicked patch from the live picture, compute the gain correction,
     /// and write the camera's live video WB registers (video.adj.red/blue,
     /// fixed-point 1024 = 1.0 — verified live on swver 797).
-    @Published var wbPickMode = false
+    @Published var wbPickMode = false {
+        didSet {
+            guard wbPickMode != oldValue else { return }
+            if wbPickMode {
+                // Reset display-only transforms (flip / vertical rotate / desqueeze)
+                // while picking, so the picture you click matches the clean sensor
+                // orientation we actually sample — no coordinate remapping needed.
+                // Restored verbatim when picking ends (a click, Cancel, or success).
+                savedWBTools = (monitor.tools.flipH, monitor.tools.flipV,
+                                monitor.tools.rotate, monitor.tools.anamorphic)
+                monitor.tools.flipH = false; monitor.tools.flipV = false
+                monitor.tools.rotate = 0;    monitor.tools.anamorphic = 1.0
+            } else if let s = savedWBTools {
+                monitor.tools.flipH = s.0; monitor.tools.flipV = s.1
+                monitor.tools.rotate = s.2; monitor.tools.anamorphic = s.3
+                savedWBTools = nil
+            }
+        }
+    }
+    private var savedWBTools: (Bool, Bool, Int, Double)?
 
     func whiteBalance(atRelativeX rx: Double, y ry: Double) {
+        // Sample from the feed you're actually WATCHING: the clean incoming SDI
+        // picture at the click (SDI feed), else the raw Ethernet frame. On SDI the
+        // old code had no raw frame, so it silently fell back to a centre-of-frame
+        // camera wbal — which is what returned "too dark" when the grey chip wasn't
+        // dead-centre. Capture the sample BEFORE disarming (that restores the
+        // display transforms); the SDI buffer is pre-transform so coords map 1:1.
+        let onSDI = (viewerSource == .sdi && sdi.isLive)
+        let patch = (onSDI ? monitor.sampleRGB(rx: rx, ry: ry) : nil)
+                    ?? lastRawFrame.flatMap { Self.rawPatchRGB(in: $0, rx: rx, ry: ry) }
         wbPickMode = false
-        // Sample the RAW sensor patch at the click (not the processed image) so
-        // the balance is measured from true sensor values — accurate, no
-        // double-correction. One click then balances BOTH feeds from that same
-        // neutral: the Ethernet display (app-side wbRed/wbBlue) and the camera
-        // video processor (video.adj → SDI + recordings). That keeps them
-        // consistent — previously the eyedropper only touched the camera side,
-        // so switching to SDI showed a different balance.
-        let raw = lastRawFrame.flatMap { Self.rawPatchRGB(in: $0, rx: rx, ry: ry) }
         runCommandAsync { conn -> (String, Double?, Double?) in
-            guard let p = raw, p.r > 1, p.g > 1, p.b > 1 else {
-                // No raw frame to measure (e.g. SDI-only) — centre camera WB.
+            guard let p = patch, p.r > 1, p.g > 1, p.b > 1 else {
+                // Nothing to measure at the click — centre the camera's own WB.
                 _ = try conn.command("wbal")
-                return ("camera WB (no raw patch — used centre)", nil, nil)
+                return ("camera WB (no sample at click — used centre)", nil, nil)
             }
             if max(p.r, p.g, p.b) > 250 {
-                return ("that spot is clipped white — click a GREY (not blown-out) area", nil, nil)
+                return ("that spot is clipped white — click a mid-GREY (not blown-out) patch", nil, nil)
+            }
+            if max(p.r, p.g, p.b) < 10 {
+                return ("that spot is too dark to balance — click a brighter neutral/grey patch", nil, nil)
             }
             // Ethernet display gains that make the clicked patch neutral.
             let ethRed  = min(3.0, max(0.4, p.g / p.r))

@@ -1896,6 +1896,7 @@ struct ContentView: View {
     // Punch-in focus zoom state.
     @State private var punchZoom: CGFloat = 1
     @State private var punchZoomBase: CGFloat = 1
+    @State private var wbHoverPoint: CGPoint?   // live eyedropper crosshair during WB pick
     @State private var punchOffset: CGSize = .zero
     @State private var punchOffsetBase: CGSize = .zero
 
@@ -2148,10 +2149,29 @@ struct ContentView: View {
                                  width: fitW, height: fitH)
             ZStack {
                 Color.black.opacity(0.15)
+                // Live eyedropper + crosshair that FOLLOWS the mouse, so you can
+                // see exactly what you'll sample. The square shows the patch size.
+                // (Drawn in SwiftUI — no NSCursor push/pop, which froze the UI.)
+                if let hp = wbHoverPoint, content.contains(hp) {
+                    Path { p in
+                        p.move(to: CGPoint(x: content.minX, y: hp.y)); p.addLine(to: CGPoint(x: content.maxX, y: hp.y))
+                        p.move(to: CGPoint(x: hp.x, y: content.minY)); p.addLine(to: CGPoint(x: hp.x, y: content.maxY))
+                    }
+                    .stroke(Color.white.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    Rectangle()
+                        .stroke(Color.yellow, lineWidth: 1.5)
+                        .frame(width: 26, height: 26)
+                        .position(hp)
+                    Image(systemName: "eyedropper.full")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.yellow)
+                        .shadow(radius: 2)
+                        .position(x: hp.x + 20, y: hp.y - 20)
+                }
                 VStack {
                     HStack(spacing: 10) {
                         Label("Click a white or neutral-gray area to white balance",
-                              systemImage: "eyedropper.halffull")
+                              systemImage: "eyedropper.full")
                             .font(.callout.bold())
                         Button("Cancel") { model.wbPickMode = false }
                             .font(.callout)
@@ -2163,6 +2183,12 @@ struct ContentView: View {
                 }
             }
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let pt): wbHoverPoint = pt
+                case .ended:          wbHoverPoint = nil
+                }
+            }
             .onTapGesture { location in
                 let rx = (location.x - content.minX) / content.width
                 let ry = (location.y - content.minY) / content.height
@@ -2171,6 +2197,7 @@ struct ContentView: View {
             }
             // Punch zoom would break the view→sensor mapping — reset it.
             .onAppear { resetPunch() }
+            .onDisappear { wbHoverPoint = nil }
         }
     }
 
@@ -2324,7 +2351,8 @@ struct ContentView: View {
                 if model.wbPickMode { model.wbPickMode = false }
                 else { model.requestWhiteBalance { model.wbPickMode = true } }
             } label: {
-                Label("WB", systemImage: "eyedropper.halffull")
+                Label(model.wbPickMode ? "Click feed…" : "WB",
+                      systemImage: model.wbPickMode ? "eyedropper.full" : "eyedropper.halffull")
             }
             .foregroundStyle(model.wbPickMode ? .orange : .primary)
             .help("Click, then click a white or neutral-GREY area — balances the Ethernet feed and the camera (SDI/recordings) from that spot. Do a Black Reference first for accurate colour.")
