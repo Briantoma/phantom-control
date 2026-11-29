@@ -1686,9 +1686,18 @@ struct ContentView: View {
         .alert("Re-do Black Reference", isPresented: $model.showBlackShadeReminder) {
             Button("Run Black Reference") { model.blackReference() }
             Button("Already did it on the camera") { model.blackRefDone = true }
+            // Snoozes: both only ever re-surface on a SPEED CHANGE — a timed
+            // snooze expiring never pops anything mid-recording by itself.
+            Button("Remind me after 5 more speed changes") { model.snoozeBlackShadeReminder(changes: 5) }
+            Button("Remind me in 20 minutes") { model.snoozeBlackShadeReminder(minutes: 20) }
+            Button("Remind me in 30 minutes") { model.snoozeBlackShadeReminder(minutes: 30) }
             Button("Later", role: .cancel) { }
         } message: {
-            Text("Frame rate changed to \(model.blackShadeReminderRate) fps. The sensor's black shade is calibrated per frame rate, so it's now stale — recordings will show fixed-pattern noise until you redo it.\n\nCap the lens, then tap Run Black Reference. (This camera has no auto shutter, so the lens must be capped for a valid reference.) If you already ran it from the camera's own button, pick \"Already did it\".")
+            Text("Frame rate changed to \(model.blackShadeReminderRate) fps. The sensor's black shade is calibrated per frame rate, so it's now stale — recordings will show fixed-pattern noise until you redo it."
+                 + (model.rateChangesSinceBref > 1
+                    ? "\n\nYou've changed speeds \(model.rateChangesSinceBref) times since the last black reference."
+                    : "")
+                 + "\n\nCap the lens, then tap Run Black Reference. (This camera has no auto shutter, so the lens must be capped for a valid reference.) If you already ran it from the camera's own button, pick \"Already did it\". The snooze options stay quiet until then — a reminder only ever appears when you change speeds, never during a recording.")
         }
         // Master reset (Help ▸ Reset Camera). Destructive — warn before wiping.
         .alert("Reset Camera?", isPresented: $model.showResetCamera) {
@@ -1696,6 +1705,20 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("This clears everything in RAM and returns the camera to a clean state:\n\n• Erases all unsaved shots in RAM\n• Full resolution at the maximum frame rate\n• 180° shutter · single partition\n• Clears any speed ramp\n• White balance to daylight (5600K) · base EI\n\nAnything not saved to a CineMag or your laptop will be lost. You'll be prompted to re-do the black reference (cap the lens) afterward.")
+        }
+        // The 10G "wrong network" trap: a multi-gig link is up, nothing answered,
+        // and the Mac has no 172.16.x.x address. One click adds it and rescans.
+        .alert("Plugged into the camera's 10G port?", isPresented: Binding(
+            get: { model.tenGigHint != nil },
+            set: { if !$0 { model.tenGigHint = nil } })) {
+            if let hint = model.tenGigHint {
+                Button("Set Up 10G Network") { model.configureXIPNetwork(hint) }
+            }
+            Button("Not Now", role: .cancel) { model.declineTenGigHint() }
+        } message: {
+            if let hint = model.tenGigHint {
+                Text("Your \(hint.iface) port is linked at \(hint.speed), but no camera answered — and this Mac has no 172.16.x.x address.\n\nPhantom 10G ports (VEO with the 10G option, UHS, TMX, CineStation…) live on their own 172.16.x.x network. The 100.100.x.x address printed on the camera is its 1G port — it won't answer on the 10G cable.\n\n\"Set Up 10G Network\" adds the 172.16 address to \(hint.iface) (your current settings are kept) and rescans. One Mac-password prompt.")
+            }
         }
     }
 

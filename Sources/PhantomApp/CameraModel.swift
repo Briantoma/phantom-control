@@ -2224,6 +2224,13 @@ final class CameraModel: ObservableObject {
                     self.connect()
                 } else {
                     self.statusLine = "No cameras found (broadcast + \(known.count) known IPs)"
+                    // Nothing found, but a port is linked at multi-gig with no
+                    // 172.16 address → almost certainly on a camera's 10G port
+                    // dialing its 1G (100.100.x.x) address. Offer the fix.
+                    if !self.tenGigHintDeclined,
+                       let hit = Self.multiGigInterfaceWithoutXIP() {
+                        self.tenGigHint = TenGigHint(iface: hit.iface, speed: hit.speed)
+                    }
                 }
             }
         }
@@ -2312,6 +2319,83 @@ final class CameraModel: ObservableObject {
     ///  2. NO ROUTE — no interface on the camera's subnet: add an alias IP on
     ///     the active wired interface (non-destructive; existing DHCP/other
     ///     config untouched).
+    // MARK: - 10G "wrong network" hint
+    // The classic trap: plug into a Phantom's 10G port (VEO 10G option, UHS, TMX,
+    // CineStation…) and dial the 100.100.x.x address printed on the camera — but
+    // that's its 1G port. The 10G port lives on the separate 172.16.x.x "XIP"
+    // network, so nothing ever answers. We can detect it without knowing the
+    // camera model: a wired link negotiated at multi-gig speed means the far end
+    // IS a 10G-class port (1G bodies like the Flex / Flex 4K negotiate 1000Base-T
+    // and never trigger this). Search failed + multi-gig link up + no 172.16
+    // address anywhere → show the hint.
+    struct TenGigHint: Identifiable { let iface: String; let speed: String; var id: String { iface } }
+    @Published var tenGigHint: TenGigHint?
+    private var tenGigHintDeclined = false      // "Not Now" silences it until relaunch
+
+    func declineTenGigHint() {
+        if tenGigHint != nil { tenGigHintDeclined = true }
+        tenGigHint = nil
+    }
+
+    /// A wired en-interface that is up + linked at ≥2.5 Gb/s while NO interface
+    /// on the Mac carries a 172.16.x.x address. nil = no trap detected.
+    static func multiGigInterfaceWithoutXIP() -> (iface: String, speed: String)? {
+        var candidates = Set<String>(), hasXIP = false
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let head = ifap else { return nil }
+        var p: UnsafeMutablePointer<ifaddrs>? = head
+        while let cur = p {
+            defer { p = cur.pointee.ifa_next }
+            let name = String(cString: cur.pointee.ifa_name)
+            guard let addr = cur.pointee.ifa_addr else { continue }
+            if addr.pointee.sa_family == sa_family_t(AF_INET) {
+                var a = sockaddr_in()
+                memcpy(&a, addr, MemoryLayout<sockaddr_in>.size)
+                if String(cString: inet_ntoa(a.sin_addr)).hasPrefix("172.16.") { hasXIP = true }
+            }
+            let flags = Int32(cur.pointee.ifa_flags)
+            if name.hasPrefix("en"), name != "en0",
+               (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0 {
+                candidates.insert(name)
+            }
+        }
+        freeifaddrs(ifap)
+        guard !hasXIP else { return nil }       // 172.16 already set up — no trap
+        for n in candidates.sorted() {
+            if let nic = XimgReceiver.nic(named: n), nic.baudrate >= 2_500_000_000 {
+                let gbps = Double(nic.baudrate) / 1_000_000_000
+                return (n, gbps >= 10 ? "10G" : String(format: "%.1fG", gbps))
+            }
+        }
+        return nil
+    }
+
+    /// One-click fix for the hint: ADD a 172.16 host address (an alias — every
+    /// existing address on the port is kept), then rescan. Same one-password
+    /// osascript pattern as configureNetwork(for:).
+    func configureXIPNetwork(_ hint: TenGigHint) {
+        tenGigHint = nil
+        let script = "ifconfig \(hint.iface) alias 172.16.0.2 netmask 255.255.0.0"
+        let prompt = "Phantom Control will add the Phantom 10G network address (172.16.0.2) to \(hint.iface) so the camera's 10G port can be reached. Your existing network settings are kept."
+        let osa = "do shell script \"\(script)\" with administrator privileges with prompt \"\(prompt)\""
+        statusLine = "Setting up the 10G (172.16) network — enter your Mac password…"
+        camQueue.async { [weak self] in
+            let p = Process()
+            p.launchPath = "/usr/bin/osascript"
+            p.arguments = ["-e", osa]
+            try? p.run(); p.waitUntilExit()
+            let ok = p.terminationStatus == 0
+            Thread.sleep(forTimeInterval: 1.5)   // let the address bind before rescanning
+            Task { @MainActor in
+                guard let self else { return }
+                self.appendLog(ok ? "network: added 172.16.0.2 on \(hint.iface) (Phantom 10G/XIP net)"
+                                  : "network: 172.16 setup cancelled")
+                self.statusLine = ok ? "10G network configured — rescanning…" : "Network setup cancelled"
+                if ok { self.discoverAndConnect() }
+            }
+        }
+    }
+
     func configureNetwork(for host: String) {
         let octs = host.split(separator: ".").compactMap { Int($0) }
         guard octs.count == 4 else { return }
@@ -3389,7 +3473,15 @@ final class CameraModel: ObservableObject {
     /// only trustworthy AFTER a black balance — otherwise a per-channel black
     /// offset skews the WB ratios and throws colour off. Drives the pre-WB warning.
     @Published var blackRefDone = false {
-        didSet { if blackRefDone { lastBrefDate = Date(); brefReminderFired = false } }
+        didSet {
+            if blackRefDone {
+                lastBrefDate = Date(); brefReminderFired = false
+                // Fresh black ref → reset the speed-change tally and any snooze.
+                rateChangesSinceBref = 0
+                brefSnoozeChangesLeft = 0
+                brefSnoozeUntil = nil
+            }
+        }
     }
     /// A white-balance action awaiting the black-ref warning's outcome.
     @Published var pendingWhiteBalance: (() -> Void)?
@@ -3401,6 +3493,28 @@ final class CameraModel: ObservableObject {
     /// new rate for the message.
     @Published var showBlackShadeReminder = false
     @Published var blackShadeReminderRate = 0
+
+    // Snooze for the speed-change reminder popup. Two flavors — and BOTH only
+    // ever surface the popup ON a speed change. A timed snooze expiring never
+    // pops anything by itself (nothing can interrupt a recording); it just means
+    // the NEXT speed change shows the reminder again.
+    private var brefSnoozeChangesLeft = 0
+    private var brefSnoozeUntil: Date?
+    /// Speed changes since the last black reference — quoted in the reminder.
+    private(set) var rateChangesSinceBref = 0
+
+    func snoozeBlackShadeReminder(changes: Int) {
+        brefSnoozeChangesLeft = changes
+        brefSnoozeUntil = nil
+        showBlackShadeReminder = false
+        appendLog("black-ref reminder snoozed for the next \(changes) speed changes")
+    }
+    func snoozeBlackShadeReminder(minutes: Int) {
+        brefSnoozeUntil = Date().addingTimeInterval(Double(minutes) * 60)
+        brefSnoozeChangesLeft = 0
+        showBlackShadeReminder = false
+        appendLog("black-ref reminder snoozed \(minutes) min (shows on the next speed change after that)")
+    }
 
     // MARK: Black-ref reminder — the Flex 2K's sensor drifts with temperature,
     // so its black reference goes stale in a way newer generations (VEO,
@@ -3727,9 +3841,21 @@ final class CameraModel: ObservableObject {
             // (also re-arms the "black balance first?" gate before a white balance)
             // and pop a center-screen reminder that can run the black ref in place.
             blackRefDone = false
+            rateChangesSinceBref += 1
             blackShadeReminderRate = r
-            showBlackShadeReminder = true
-            appendLog("black-ref reminder: frame rate → \(r) fps (black shade may be stale)")
+            // Honor an active snooze. Note the popup only EVER appears right here,
+            // on a user speed change — a timed snooze expiring mid-take does
+            // nothing until the next time the operator changes speeds.
+            if brefSnoozeChangesLeft > 0 {
+                brefSnoozeChangesLeft -= 1
+                appendLog("black-ref reminder snoozed (\(brefSnoozeChangesLeft) speed changes left) — rate → \(r) fps")
+            } else if let until = brefSnoozeUntil, Date() < until {
+                appendLog("black-ref reminder snoozed (~\(max(1, Int(until.timeIntervalSinceNow / 60))) min left) — rate → \(r) fps")
+            } else {
+                brefSnoozeUntil = nil
+                showBlackShadeReminder = true
+                appendLog("black-ref reminder: frame rate → \(r) fps (black shade may be stale)")
+            }
         }
     }
 
