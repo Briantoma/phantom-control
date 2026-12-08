@@ -38,7 +38,7 @@ struct CineSlot: Identifiable {
         }
     }
 
-    var label: String { id == 0 ? "LIVE" : "C\(id)" }
+    var label: String { id == 0 ? "LIVE" : "RAM \(id)" }
 }
 
 /// Production metadata entered by the user (Capture One-style tethering fields),
@@ -161,10 +161,18 @@ final class CameraModel: ObservableObject {
     }
 
     // Camera state
-    @Published var cines: [CineSlot] = []
+    @Published var cines: [CineSlot] = [] {
+        // A partition that's listed but no longer stored was deleted or re-recorded:
+        // its marked ranges point at frames that are gone.
+        didSet {
+            let gone = clipRanges.keys.filter { k in cines.contains { $0.id == k && $0.state != .stored } }
+            for k in gone { clipRanges[k] = nil }
+        }
+    }
     @Published var selectedCine: Int = 1 {
         didSet {
             if selectedCine != oldValue {
+                selectedRangeID = nil
                 refreshCapacity(force: true)
                 playbackSource = .ram(selectedCine)
             }
@@ -247,8 +255,19 @@ final class CameraModel: ObservableObject {
     }
     @Published var playbackSource: PlaybackSource = .ram(1)
     @Published var playFrame: Double = 0
-    @Published var inPoint: Double = 0
-    @Published var outPoint: Double = 0
+    @Published var inPoint: Double = 0 { didSet { syncSelectedRange(); if inPoint != oldValue { pushSaveRange() } } }  // the 1 Hz poll re-assigns: pushing each time overwrote the iPad's range
+    @Published var outPoint: Double = 0 { didSet { syncSelectedRange(); if outPoint != oldValue { pushSaveRange() } } }
+    /// Several in/out ranges per RAM partition. The deck's in/out edits the selected one.
+    struct ClipRange: Identifiable, Equatable {
+        let id = UUID()
+        var lo: Int
+        var hi: Int
+        var savedMac = false, savedMag = false   // this exact range was saved (cleared when it's edited)
+        var frames: Int { hi - lo + 1 }
+        var saved: Bool { savedMac || savedMag }
+    }
+    @Published var clipRanges: [Int: [ClipRange]] = [:]
+    @Published var selectedRangeID: UUID?
     @Published var isPlaying = false
     @Published var loopPlayback = true
     /// Playback speed multiplier (1 = real time). Drives frame-skip / extra
@@ -311,6 +330,7 @@ final class CameraModel: ObservableObject {
     @Published var supportsDark = false             // cam.dark (BlackShade shutter)
     @Published var supportsQuiet = false            // cam.quiet (fan mode)
     @Published var supportsWBTemp = false           // video.adj.wbtemp (Kelvin WB)
+    @Published var wbTempK = 0                      // video.adj.wbtemp read back; 0 = unknown
     @Published var supportsCinesVar = false         // cam.cines (direct partition count)
     /// SDI/HDMI output standard (`video.system`): the codes the camera reports as
     /// supported (`info.videosystems`) and the one currently active.
@@ -340,6 +360,7 @@ final class CameraModel: ObservableObject {
     }
 
     func setWBTemp(_ kelvin: Int) {
+        wbTempK = kelvin
         sendSimple("set video.adj.wbtemp \(kelvin)", label: "WB \(kelvin)K")
         // The camera recomputes video.adj.red/blue from the Kelvin — re-read so
         // the Match-SDI Ethernet develop doesn't go stale against the SDI.
@@ -570,8 +591,8 @@ final class CameraModel: ObservableObject {
         didSet { UserDefaults.standard.set(magSaveKeepsRAM, forKey: "magSaveKeepRAM") }
     }
     private var knownStored: Set<Int> = []
-    private var downloadQueue: [(cine: Int, delete: Bool)] = []
-    private var magSaveQueue: [Int] = []
+    private var downloadQueue: [(cine: Int, delete: Bool, first: Int?, last: Int?)] = []
+    private var magSaveQueue: [(cine: Int, first: Int?, last: Int?)] = []
 
     /// Watches for freshly stored shots and, depending on the auto-save mode,
     /// downloads each to the Mac OR saves each onto the CineMag — then clears
@@ -581,15 +602,15 @@ final class CameraModel: ObservableObject {
         guard autoSaveTriggered || autoSaveToMag else { return }
         let fresh = storedNow.subtracting(knownStored)
         if autoSaveToMag {
-            for n in fresh.sorted() where !magSaveQueue.contains(n) && magSavingCine != n {
-                magSaveQueue.append(n)
+            for n in fresh.sorted() where !magSaveQueue.contains(where: { $0.cine == n && $0.first == nil }) && magSavingCine != n {
+                magSaveQueue.append((n, nil, nil))
                 appendLog("auto-save→mag queued C\(n)")
             }
             pumpMagSave()
             return
         }
         for n in fresh.sorted() where !downloadQueue.contains(where: { $0.cine == n }) {
-            downloadQueue.append((n, true))
+            downloadQueue.append((n, true, nil, nil))
             appendLog("auto-save queued C\(n)")
         }
         queuedDownloads = downloadQueue.count
@@ -604,19 +625,21 @@ final class CameraModel: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.pumpMagSave() }
             return
         }
-        magSaveCine(magSaveQueue.removeFirst())
+        let job = magSaveQueue.removeFirst()
+        magSaveCine(job.cine, first: job.first, last: job.last)
     }
 
     /// fsave C<n> onto the CineMag, wait until the write actually lands
     /// (mag.takes goes up and the mag is idle again), and only THEN clear the
     /// RAM partition. If the save can't be confirmed, the partition is kept.
-    private func magSaveCine(_ n: Int) {
+    private func magSaveCine(_ n: Int, first rangeFirst: Int? = nil, last rangeLast: Int? = nil) {
         magSavingCine = n
-        magBusy = "Saving C\(n) → CineMag…"
+        magBusy = "Saving RAM \(n) → CineMag…"
+        let keepRAM = rangeFirst != nil   // a marked range is a part of the shot: never clear the partition
         runCommandAsync { conn -> (Int, String) in
             let c = try conn.get("c\(n)")
-            let first = PhantomProtocol.find("firstfr", in: c)?.intValue ?? 0
-            let last = PhantomProtocol.find("lastfr", in: c)?.intValue ?? 0
+            let first = rangeFirst ?? PhantomProtocol.find("firstfr", in: c)?.intValue ?? 0
+            let last = rangeLast ?? PhantomProtocol.find("lastfr", in: c)?.intValue ?? 0
             let before = PhantomProtocol.find("takes", in: (try? conn.get("mag.takes")) ?? [:])?.intValue ?? -1
             let reply = try conn.command("fsave {cine:\(n), firstframe:\(first), lastframe:\(last)}", timeout: 15)
             return (before, reply)
@@ -624,17 +647,17 @@ final class CameraModel: ObservableObject {
             guard let self else { return }
             guard let (before, reply) = result, reply.contains("Ok") else {
                 self.magBusy = nil
-                self.magOpResult = "Mag save C\(n) refused: \((result?.1 ?? "no reply").trimmingCharacters(in: .whitespacesAndNewlines)) — partition kept."
+                self.magOpResult = "Mag save RAM \(n) refused: \((result?.1 ?? "no reply").trimmingCharacters(in: .whitespacesAndNewlines)) — partition kept."
                 self.appendLog("auto-save→mag C\(n) REFUSED")
                 self.magSavingCine = nil
                 self.pumpMagSave()
                 return
             }
-            self.pollMagSave(n, takesBefore: before, deadline: Date().addingTimeInterval(600))
+            self.pollMagSave(n, takesBefore: before, keepRAM: keepRAM, range: rangeFirst.flatMap { f in rangeLast.map { (f, $0) } }, deadline: Date().addingTimeInterval(600))
         }
     }
 
-    private func pollMagSave(_ n: Int, takesBefore: Int, deadline: Date) {
+    private func pollMagSave(_ n: Int, takesBefore: Int, keepRAM: Bool = false, range: (Int, Int)? = nil, deadline: Date) {
         runCommandAsync { conn -> (Int, Int) in
             let takes = PhantomProtocol.find("takes", in: (try? conn.get("mag.takes")) ?? [:])?.intValue ?? -1
             let prog = PhantomProtocol.find("progress", in: (try? conn.get("mag.progress")) ?? [:])?.intValue ?? -1
@@ -645,7 +668,8 @@ final class CameraModel: ObservableObject {
             let prog = r?.1 ?? -1
             // Landed: the take count went up and the mag isn't mid-write.
             if takesBefore >= 0, takes > takesBefore, prog <= 0 || prog >= 100 {
-                if self.magSaveKeepsRAM {
+                if let r = range { self.markRangeSaved(n, r.0, r.1, mag: true) }
+                if self.magSaveKeepsRAM || keepRAM {
                     // Keep the shot in RAM too — mark it saved, don't re-arm.
                     self.savedCines.insert(n)
                     self.appendLog("auto-save→mag: C\(n) safely on mag (take #\(takes)) — kept in RAM")
@@ -667,14 +691,14 @@ final class CameraModel: ObservableObject {
                 }
             } else if Date() > deadline {
                 self.magBusy = nil
-                self.magOpResult = "Mag save C\(n): couldn't confirm it landed — partition KEPT (not cleared)."
+                self.magOpResult = "Mag save RAM \(n): couldn't confirm it landed — partition KEPT (not cleared)."
                 self.appendLog("auto-save→mag C\(n): TIMEOUT waiting for mag write — partition kept")
                 self.magSavingCine = nil
                 self.pumpMagSave()
             } else {
-                if prog > 0 { self.magBusy = "Saving C\(n) → CineMag… \(prog)%" }
+                if prog > 0 { self.magBusy = "Saving RAM \(n) → CineMag… \(prog)%" }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    self?.pollMagSave(n, takesBefore: takesBefore, deadline: deadline)
+                    self?.pollMagSave(n, takesBefore: takesBefore, keepRAM: keepRAM, range: range, deadline: deadline)
                 }
             }
         }
@@ -689,7 +713,7 @@ final class CameraModel: ObservableObject {
             return
         }
         for n in stored where !downloadQueue.contains(where: { $0.cine == n }) {
-            downloadQueue.append((n, false))
+            downloadQueue.append((n, false, nil, nil))
         }
         queuedDownloads = downloadQueue.count
         appendLog("dump all: queued \(stored.map { "C\($0)" }.joined(separator: ", "))")
@@ -701,7 +725,7 @@ final class CameraModel: ObservableObject {
         guard downloadProgress == nil, let job = downloadQueue.first else { return }
         downloadQueue.removeFirst()
         queuedDownloads = downloadQueue.count
-        downloadCine(job.cine, deleteAfter: job.delete)
+        downloadCine(job.cine, first: job.first, last: job.last, deleteAfter: job.delete)
     }
 
     // MARK: SDI look & OSD
@@ -833,7 +857,13 @@ final class CameraModel: ObservableObject {
     // MARK: Viewer assists
     @Published var focusPeaking = false
     @Published var showGrid = false
-    @Published var gridDivisions = 3      // 2 = halves, 3 = thirds, 4 = quarters
+    /// Grid cells across and down (3 × 3 = thirds); 1 = no lines that way.
+    @Published var gridColumns = UserDefaults.standard.object(forKey: "gridColumns") as? Int ?? 3 {
+        didSet { UserDefaults.standard.set(gridColumns, forKey: "gridColumns") }
+    }
+    @Published var gridRows = UserDefaults.standard.object(forKey: "gridRows") as? Int ?? 3 {
+        didSet { UserDefaults.standard.set(gridRows, forKey: "gridRows") }
+    }
     @Published var gridCrosshair = true
     @Published var gridColorName = "white"
     @Published var gridOpacity: Double = 0.35
@@ -848,6 +878,71 @@ final class CameraModel: ObservableObject {
     // Frame guides: a configurable list of aspect-ratio boxes (ratio, scale,
     // position, color, line opacity, outside dim) — a SmallHD/RED-style guide
     // system edited in the Frame Guides window.
+    /// The iPad's production area: one rectangle in sensor pixels of the current resolution,
+    /// drawn as its own guide, apart from frameGuideList. (The iPad sets the camera's SDI box itself.)
+    struct ProdArea: Codable, Equatable { var x = 0, y = 0, w = 0, h = 0, on = false }
+    @Published var prodArea: ProdArea = (UserDefaults.standard.data(forKey: "prodArea")
+        .flatMap { try? JSONDecoder().decode(ProdArea.self, from: $0) }) ?? ProdArea() {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(prodArea), forKey: "prodArea") }
+    }
+    /// SDI frameline: the camera draws prodArea on its SDI out as its production area
+    /// (video.pax/pay = size, paox/paoy = offset from the centre, pamode = on). The iPad writes
+    /// the same variables, so the last one to write wins.
+    func setFrameline(_ a: ProdArea) {
+        var a = a
+        let W = max(resWidth, 16), H = max(resHeight, 16)
+        a.w = min(W, max(16, a.w)) / 2 * 2; a.h = min(H, max(16, a.h)) / 2 * 2
+        a.x = min(W - a.w, max(0, a.x)); a.y = min(H - a.h, max(0, a.y))
+        prodArea = a
+        let ox = a.x + a.w / 2 - W / 2, oy = a.y + a.h / 2 - H / 2
+        sendSimple("set video.pax \(a.w)", label: nil); sendSimple("set video.pay \(a.h)", label: nil)
+        sendSimple("set video.paox \(ox)", label: nil); sendSimple("set video.paoy \(oy)", label: nil)
+        sendSimple("set video.pamode \(a.on ? 1 : 0)", label: a.on ? "SDI frameline \(a.w)×\(a.h)" : "SDI frameline off")
+    }
+    /// The largest centred box of width ÷ height in the current resolution, shown.
+    func fitFrameline(_ ratio: Double) {
+        guard ratio > 0, resWidth > 0, resHeight > 0 else { return }
+        var w = resWidth, h = Int(Double(resWidth) / ratio)
+        if h > resHeight { h = resHeight; w = Int(Double(resHeight) * ratio) }
+        setFrameline(ProdArea(x: (resWidth - w) / 2, y: (resHeight - h) / 2, w: w, h: h, on: true))
+    }
+    /// Moves the frameline by dx, dy pixels (Settings › Display).
+    func nudgeFrameline(dx: Int, dy: Int) {
+        var a = prodArea; a.x += dx; a.y += dy; setFrameline(a)
+    }
+    /// The frameline's ratio, e.g. 2.39, or nil when off.
+    var framelineRatio: Double? { prodArea.on && prodArea.h > 0 ? Double(prodArea.w) / Double(prodArea.h) : nil }
+    /// Reads the camera's production area on connect; a camera without one keeps the Mac's copy.
+    func readFrameline() {
+        runCommandAsync { conn -> ProdArea? in
+            func g(_ k: String) -> Int? { PhantomProtocol.find(k, in: (try? conn.get("video.\(k)")) ?? [:])?.intValue }
+            guard let w = g("pax"), let h = g("pay"), w > 0, h > 0 else { return nil }
+            return ProdArea(x: g("paox") ?? 0, y: g("paoy") ?? 0, w: w, h: h, on: (g("pamode") ?? 0) != 0)
+        } onResult: { [weak self] r in
+            guard let self, let r = r ?? nil else { return }
+            // centre offsets → top-left
+            self.prodArea = ProdArea(x: (self.resWidth - r.w) / 2 + r.x, y: (self.resHeight - r.h) / 2 + r.y,
+                                     w: r.w, h: r.h, on: r.on)
+        }
+    }
+
+    /// The production area as fractions of the frame, nil when off or empty.
+    var prodAreaUnit: CGRect? {
+        guard prodArea.on, prodArea.w > 0, prodArea.h > 0, resWidth > 0, resHeight > 0 else { return nil }
+        return CGRect(x: Double(prodArea.x) / Double(resWidth), y: Double(prodArea.y) / Double(resHeight),
+                      width: Double(prodArea.w) / Double(resWidth), height: Double(prodArea.h) / Double(resHeight))
+    }
+    /// CineMag take names kept by the iPad (flash takes can't carry names on the camera),
+    /// keyed "<trigtime secs>-<frcount>" so a take matches on any camera or CineStation.
+    @Published var takeNames: [String: String] = UserDefaults.standard.dictionary(forKey: "takeNames") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(takeNames, forKey: "takeNames") }
+    }
+    /// The iPad's name for a CineMag take, if it gave one (read-only on the Mac).
+    func takeName(_ t: MagTake) -> String? { takeNames["\(t.triggerSecs)-\(t.frames)"].flatMap { $0.isEmpty ? nil : $0 } }
+    /// Off by default: name CineMag downloads after the iPad's take names.
+    @Published var nameDownloadsFromTakeNames = UserDefaults.standard.bool(forKey: "nameDownloadsFromTakeNames") {
+        didSet { UserDefaults.standard.set(nameDownloadsFromTakeNames, forKey: "nameDownloadsFromTakeNames") }
+    }
     @Published var frameGuideList: [FrameGuide] = [] {
         didSet {   // persist so the day's guide setup survives app restarts
             if let data = try? JSONEncoder().encode(frameGuideList) {
@@ -1017,6 +1112,10 @@ final class CameraModel: ObservableObject {
         .init(id: 21, label: "1080p25",       clean: true),
         .init(id: 36, label: "1080p24",       clean: true),
         .init(id: 44, label: "1080p23.98",    clean: true),
+        // 3G-SDI 1080p50/59.94/60: codes with bit 30 set (PhSharp VIDEOSYS_1080P60 etc., PCC 4.1)
+        .init(id: 1073741892, label: "1080p60",    clean: true),
+        .init(id: 1073741900, label: "1080p59.94", clean: true),
+        .init(id: 1073741893, label: "1080p50",    clean: true),
         .init(id: 68, label: "1080i60",       clean: false),
         .init(id: 76, label: "1080i59.94",    clean: false),
         .init(id: 69, label: "1080i50",       clean: false),
@@ -1031,7 +1130,28 @@ final class CameraModel: ObservableObject {
     var videoSystemOptions: [VideoSystemOption] {
         let avail = Set(availableVideoSystems)
         let known = Self.videoSystemTable.filter { avail.contains($0.id) }
-        return known.isEmpty ? Self.videoSystemTable.filter { $0.clean } : known
+        // a code this table doesn't know still shows, by number, so newer firmware modes aren't hidden
+        let unknown = availableVideoSystems.filter { c in !Self.videoSystemTable.contains { $0.id == c } }
+            .map { VideoSystemOption(id: $0, label: "code \($0)", clean: false) }
+        return known.isEmpty && unknown.isEmpty ? Self.videoSystemTable.filter { $0.clean } : known + unknown
+    }
+
+    /// Frames per second of a video system code, from its label (1080p23.98 → 23.976).
+    static func videoSystemRate(_ code: Int) -> Double? {
+        switch code { case 0: return 30000.0 / 1001; case 1: return 25; default: break }
+        let label = videoSystemLabel(code)
+        guard let r = label.range(of: #"(p|i|PsF)[0-9.]+$"#, options: .regularExpression) else { return nil }
+        let n = Double(label[r].drop { !$0.isNumber }) ?? 0
+        switch n { case 23.98: return 24000.0 / 1001; case 29.97: return 30000.0 / 1001; case 59.94: return 60000.0 / 1001
+                   default: return n > 0 ? n : nil }
+    }
+
+    /// Rate first, for the playback picker: "23.98 — 1080p".
+    static func videoSystemRateLabel(_ code: Int) -> String {
+        let label = videoSystemLabel(code)
+        guard let r = label.range(of: #"(p|i|PsF)[0-9.]+$"#, options: .regularExpression) else { return label }
+        let tail = label[r], kind = tail.prefix { !$0.isNumber }
+        return "\(tail.drop { !$0.isNumber }) — \(label[..<r.lowerBound])\(kind)"
     }
 
     static func videoSystemLabel(_ code: Int) -> String {
@@ -1325,6 +1445,13 @@ final class CameraModel: ObservableObject {
         return urls
     }
 
+    private var tangent: TangentClient?
+    /// Tangent panels (Element through Tangent Hub, Micro Color Panel through Panel Hub).
+    func startTangent() {
+        if tangent == nil { tangent = TangentClient(model: self) }
+        tangent?.start()
+    }
+
     func startRemote() {
         guard remote == nil else { return }
         remote = RemoteControl(token: remoteToken, responder: { [weak self] path in
@@ -1348,6 +1475,13 @@ final class CameraModel: ObservableObject {
         }
         // Live SDI/viewer frame as a JPEG, for the phone's preview. Polled a few
         // times a second — answer quietly, no log.
+        // Erase arming: any deliberate command other than Confirm cancels it; background
+        // traffic (polls, the iPad's range / name / area sync) doesn't.
+        let passive = ["/stream", "/screenshot", "/appicon", "/putrange", "/delrange", "/takename",
+                       "/prodarea", "/arm/", "/confirm"]
+        if armedErase != nil, path != "/", !path.hasPrefix("/frame"), !passive.contains(where: { path.hasPrefix($0) }) {
+            disarmErase()
+        }
         if path.hasPrefix("/frame") {
             if let jpeg = currentViewerJPEG() {
                 return RemoteResponse(contentType: "image/jpeg", bodyData: jpeg,
@@ -1429,6 +1563,37 @@ final class CameraModel: ObservableObject {
         case path.hasPrefix("/proxy"): saveSDIProxy()
         case path.hasPrefix("/savesmart"): saveInOutSmart()   // mag if present, else Mac
         case path.hasPrefix("/download"): downloadSelectedCine()
+        case path.hasPrefix("/step/"):
+            if let n = Int(path.dropFirst("/step/".count)) { stepFrame(n) }
+        case path.hasPrefix("/playmode/"):
+            switch String(path.dropFirst("/playmode/".count)) {
+            case "all": playMode = .allRanges
+            case "clip": playMode = .wholeClip
+            default: playMode = .range
+            }
+        case path.hasPrefix("/shuttle/"):
+            if let c = path.dropFirst("/shuttle/".count).first { shuttle(c) }
+        case path.hasPrefix("/demo"): connectDemoCamera()
+        case path.hasPrefix("/putrange/"), path.hasPrefix("/delrange/"):
+            // From the iPad: /putrange/<cine>/<in>/<out> adds a range unless it is there, /delrange removes it.
+            let n = path.split(separator: "/").dropFirst().compactMap { Int($0) }
+            guard n.count == 3, n[0] > 0, n[1] <= n[2] else { return RemoteResponse(status: 400, body: "bad range") }
+            if path.hasPrefix("/put") {
+                if !(clipRanges[n[0]] ?? []).contains(where: { $0.lo == n[1] && $0.hi == n[2] }) {
+                    clipRanges[n[0], default: []].append(ClipRange(lo: n[1], hi: n[2]))
+                }
+            } else {
+                clipRanges[n[0]]?.removeAll { $0.lo == n[1] && $0.hi == n[2] }
+                if !(currentRanges.contains { $0.id == selectedRangeID }) { selectedRangeID = nil }
+            }
+        case path.hasPrefix("/addrange"): addRange()
+        case path.hasPrefix("/rangesmac"): saveRangesToMac()
+        case path.hasPrefix("/saverange/"):
+            // From the iPad: /saverange/<cine>/<in>/<out> saves just that range to the Mac.
+            let n = path.split(separator: "/").dropFirst().compactMap { Int($0) }
+            guard n.count == 3, n[0] > 0, n[1] <= n[2] else { return RemoteResponse(status: 400, body: "bad range") }
+            saveRangesToMac(only: (n[0], n[1], n[2]))
+        case path.hasPrefix("/rangesmag"): saveRangesToMag()
         case path.hasPrefix("/trigpos/"):
             // Where the trigger sits in the take: keep footage BEFORE it (end),
             // AFTER it (start), or split 50/50 (mid). Sets post-trigger frames.
@@ -1445,6 +1610,13 @@ final class CameraModel: ObservableObject {
             }
         case path.hasPrefix("/resetinout"): resetInOut()
         case path.hasPrefix("/clearram"): clearAllRam()
+        case path.hasPrefix("/arm/"):
+            guard let what = ArmedErase(rawValue: String(path.dropFirst("/arm/".count))) else {
+                return RemoteResponse(status: 400, body: "bad arm")
+            }
+            armErase(what)
+        case path.hasPrefix("/confirm"): confirmErase()
+        case path.hasPrefix("/disarm"): disarmErase()
         case path.hasPrefix("/rate/"):
             if let r = Int(path.dropFirst("/rate/".count)), r > 0 {
                 frameRate = r
@@ -1513,7 +1685,11 @@ final class CameraModel: ObservableObject {
             if !name.isEmpty, !name.contains("/"), FileManager.default.fileExists(atPath: url.path) { loadOverlay(url) }
         // ── Grid (phone) ──
         case path.hasPrefix("/grid/div/"):
-            if let n = Int(path.dropFirst("/grid/div/".count)) { gridDivisions = n; showGrid = true }
+            if let n = Int(path.dropFirst("/grid/div/".count)) { gridColumns = min(12, max(1, n)); gridRows = gridColumns; showGrid = true }
+        case path.hasPrefix("/grid/cols/"):
+            if let n = Int(path.dropFirst("/grid/cols/".count)) { gridColumns = min(12, max(1, n)); showGrid = true }
+        case path.hasPrefix("/grid/rows/"):
+            if let n = Int(path.dropFirst("/grid/rows/".count)) { gridRows = min(12, max(1, n)); showGrid = true }
         case path.hasPrefix("/grid/crosshair"): gridCrosshair.toggle()
         case path.hasPrefix("/grid/opacity/"):
             if let n = Int(path.dropFirst("/grid/opacity/".count)) { gridOpacity = Double(min(100, max(5, n))) / 100 }
@@ -1535,6 +1711,42 @@ final class CameraModel: ObservableObject {
                let pct = Int(parts[1]) {
                 frameGuideList[i].scale = Double(min(100, max(20, pct))) / 100
             }
+        case path.hasPrefix("/prodarea/"):
+            // /prodarea/<x>/<y>/<w>/<h>/<on>, in pixels of the current resolution
+            let v = path.dropFirst("/prodarea/".count).split(separator: "/").map { Int($0) }
+            guard v.count == 5, let x = v[0], let y = v[1], let w = v[2], let h = v[3], let on = v[4],
+                  x >= 0, y >= 0, w >= 0, h >= 0, on == 0 || on == 1 else {
+                return RemoteResponse(status: 400, body: "bad area")
+            }
+            setFrameline(ProdArea(x: x, y: y, w: w, h: h, on: on == 1))
+        case path.hasPrefix("/takename/"):
+            // /takename/<secs-frcount>/<url-encoded name>; an empty name deletes it
+            let rest = path.dropFirst("/takename/".count)
+            let key = String(rest.prefix { $0 != "/" })
+            let raw = rest.dropFirst(key.count).drop { $0 == "/" }
+            guard key.range(of: #"^\d+-\d+$"#, options: .regularExpression) != nil,
+                  let name = String(raw).removingPercentEncoding?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                return RemoteResponse(status: 400, body: "bad take name")
+            }
+            takeNames[key] = name.isEmpty ? nil : name
+        case path.hasPrefix("/guide/custom/"):
+            // /guide/custom/<id>/<ratio×1000>: 2390 → a Custom 2.39:1 box
+            let parts = path.dropFirst("/guide/custom/".count).split(separator: "/")
+            guard parts.count == 2, let n = Int(parts[1]), n > 0,
+                  let i = frameGuideList.firstIndex(where: { $0.id.uuidString == String(parts[0]) }) else {
+                return RemoteResponse(status: 400, body: "bad guide")
+            }
+            frameGuideList[i].ratioName = "Custom"
+            frameGuideList[i].customRatio = min(5, max(0.2, Double(n) / 1000))
+        case path.hasPrefix("/guide/offset/"):
+            // /guide/offset/<id>/<x%>/<y%>: signed percents of the frame, −50…50
+            let parts = path.dropFirst("/guide/offset/".count).split(separator: "/")
+            guard parts.count == 3, let x = Int(parts[1]), let y = Int(parts[2]),
+                  let i = frameGuideList.firstIndex(where: { $0.id.uuidString == String(parts[0]) }) else {
+                return RemoteResponse(status: 400, body: "bad guide")
+            }
+            frameGuideList[i].offsetX = Double(min(50, max(-50, x))) / 100
+            frameGuideList[i].offsetY = Double(min(50, max(-50, y))) / 100
         default:
             appendLog("remote: unknown \(path)")
             return RemoteResponse(status: 404, body: "unknown endpoint")
@@ -1562,6 +1774,12 @@ final class CameraModel: ObservableObject {
             "snsTemp": sensorTemp,
             "mode": mode.rawValue,
             "selected": selectedCine,
+            "playMode": playMode.rawValue, "reverse": playReverse,
+            "ranges": currentRanges.map { ["in": $0.lo, "out": $0.hi, "selected": $0.id == selectedRangeID,
+                                           "savedMac": $0.savedMac, "savedMag": $0.savedMag] },
+            "allRanges": Dictionary(uniqueKeysWithValues: clipRanges.map { ("\($0.key)", $0.value.map { [$0.lo, $0.hi] }) }),
+            "rangesSaved": Dictionary(uniqueKeysWithValues: clipRanges.map { ("\($0.key)", $0.value.map {
+                ["lo": $0.lo, "hi": $0.hi, "mac": $0.savedMac, "mag": $0.savedMag] as [String: Any] }) }),
             "autosave": autoSaveTriggered,
             "queued": queuedDownloads,
             "downloadStatus": downloadStatus,
@@ -1601,11 +1819,17 @@ final class CameraModel: ObservableObject {
                 "opacity": Int((overlayOpacity * 100).rounded()), "blink": overlayBlinkSpeed,
                 "shots": screenshotURLs().map { $0.lastPathComponent },
             ],
-            "grid": ["on": showGrid, "div": gridDivisions, "crosshair": gridCrosshair,
+            "grid": ["on": showGrid, "div": gridColumns, "cols": gridColumns, "rows": gridRows, "crosshair": gridCrosshair,
                      "opacity": Int((gridOpacity * 100).rounded())],
             "guidePresets": CameraModel.frameGuidePresets.map { $0.name },
+            "prodarea": ["x": prodArea.x, "y": prodArea.y, "w": prodArea.w, "h": prodArea.h, "on": prodArea.on],
+            "takeNames": takeNames,
+            "armed": armedErase?.rawValue ?? "", "armedLabel": armedLabel ?? "",
+            "triggerOnPress": triggerOnPress,
             "guides": frameGuideList.map { ["id": $0.id.uuidString, "ratio": $0.ratioName,
-                                            "on": $0.enabled, "scale": Int(($0.scale * 100).rounded())] },
+                                            "on": $0.enabled, "scale": Int(($0.scale * 100).rounded()),
+                                            "custom": $0.customRatio,
+                                            "x": Int(($0.offsetX * 100).rounded()), "y": Int(($0.offsetY * 100).rounded())] },
             "flickerScanning": flickerScanning,
             "flickerHz": flicker.reading.frequencyHz,
             "flickerAmp": flicker.reading.amplitudePct,
@@ -1668,7 +1892,7 @@ final class CameraModel: ObservableObject {
     /// when the underlying frame is static (e.g. paused, or the blink phase flips).
     private func monitorOverlaySignature() -> Int {
         var h = Hasher()
-        h.combine(showGrid); h.combine(gridDivisions); h.combine(gridCrosshair)
+        h.combine(showGrid); h.combine(gridColumns); h.combine(gridRows); h.combine(gridCrosshair)
         h.combine(gridColorName); h.combine(gridOpacity)
         h.combine(guidesVisible); h.combine(frameGuideList.count)
         for g in frameGuideList {
@@ -1676,6 +1900,7 @@ final class CameraModel: ObservableObject {
             h.combine(g.offsetX); h.combine(g.offsetY); h.combine(g.colorName)
             h.combine(g.lineOpacity); h.combine(g.dimOutside)
         }
+        h.combine(prodAreaUnit?.debugDescription)
         h.combine(overlayEnabled); h.combine(overlayName); h.combine(effectiveOverlayOpacity)
         return h.finalize()
     }
@@ -1717,16 +1942,22 @@ final class CameraModel: ObservableObject {
                 ctx.setLineWidth(max(2, W / 360)); ctx.stroke(r)
             }
         }
+        if let u = prodAreaUnit {
+            let r = CGRect(x: u.minX * W, y: H - u.maxY * H, width: u.width * W, height: u.height * H)  // CG is bottom-up
+            ctx.setStrokeColor(NSColor.systemYellow.cgColor)
+            ctx.setLineWidth(max(2, W / 360)); ctx.stroke(r)
+        }
         if showGrid {
-            let n = max(gridDivisions, 1)
+            let cols = max(gridColumns, 1), rows = max(gridRows, 1)
             ctx.setStrokeColor(NSColor(gridColor).withAlphaComponent(CGFloat(gridOpacity)).cgColor)
             ctx.setLineWidth(max(1, W / 720)); ctx.beginPath()
-            if n > 1 {
-                for i in 1..<n {
-                    let fx = W * CGFloat(i) / CGFloat(n), fy = H * CGFloat(i) / CGFloat(n)
-                    ctx.move(to: CGPoint(x: fx, y: 0)); ctx.addLine(to: CGPoint(x: fx, y: H))
-                    ctx.move(to: CGPoint(x: 0, y: fy)); ctx.addLine(to: CGPoint(x: W, y: fy))
-                }
+            for i in stride(from: 1, to: cols, by: 1) {
+                let fx = W * CGFloat(i) / CGFloat(cols)
+                ctx.move(to: CGPoint(x: fx, y: 0)); ctx.addLine(to: CGPoint(x: fx, y: H))
+            }
+            for i in stride(from: 1, to: rows, by: 1) {
+                let fy = H * CGFloat(i) / CGFloat(rows)
+                ctx.move(to: CGPoint(x: 0, y: fy)); ctx.addLine(to: CGPoint(x: W, y: fy))
             }
             if gridCrosshair {
                 let cx = W / 2, cy = H / 2, a = max(10, W / 45)
@@ -2099,6 +2330,17 @@ final class CameraModel: ObservableObject {
     private(set) var xMax = 2560
     private(set) var yMax = 1600
     private let camQueue = DispatchQueue(label: "phantom.camera", qos: .userInitiated)
+    /// The Ethernet live preview gets its own connection and queue: a 4K 16-bit frame
+    /// takes ~2.5 s over the camera's TCP image path (measured on a VEO4K), and on the
+    /// shared queue every command waited behind it. The camera serves connections
+    /// independently, so commands stay at ~1 ms while the preview streams.
+    private final class LiveLink { var conn: CameraConnection? }
+    private let liveLink = LiveLink()   // touched only on liveQueue
+    private let liveQueue = DispatchQueue(label: "phantom.live", qos: .utility)
+    /// Scrub moves get a third connection: a vplay takes ~32 ms on the camera, but on the
+    /// shared queue it waited 0.1–0.25 s behind status polls.
+    private let scrubLink = LiveLink()
+    private let scrubQueue = DispatchQueue(label: "phantom.scrub", qos: .userInteractive)
     private var liveLoopGeneration = 0
     private var pollTimer: Timer?
     private var playTask: Task<Void, Never>?
@@ -2202,6 +2444,14 @@ final class CameraModel: ObservableObject {
         return ["100.100.111.76", "172.16.36.248"]
     }() {
         didSet { UserDefaults.standard.set(knownCameraIPs, forKey: "knownCameraIPs") }
+    }
+
+    /// Starts the built-in demo camera on this Mac and connects to it, to try the app without a camera.
+    func connectDemoCamera() {
+        do { try DemoCamera.shared.start() }
+        catch { appendLog("demo camera: \(error) — connecting to whatever answers there") }
+        host = "127.0.0.1"
+        connect()
     }
 
     func discoverAndConnect() {
@@ -2491,6 +2741,9 @@ final class CameraModel: ObservableObject {
 
     func setEI(_ ei: Int) {
         guard baseEI > 0, ei >= baseEI else { return }
+        // VEO-class bodies take gain as a float (1.0 = native); the fixed-point value
+        // below (1024 = 1×) pinned them at their 8× maximum. Effective EI = base × gain.
+        if supportsWBTemp { setGain(Double(ei) / Double(baseEI)); return }
         let gain = 1024 * ei / baseEI
         videoGain = gain
         sendSimple("set video.adj.gain \(gain)", label: "EI → \(ei) (gain \(gain))")
@@ -2593,6 +2846,7 @@ final class CameraModel: ObservableObject {
                     self.refreshCameraColor()
                     self.refreshTimecode()
                     self.refreshAutoMode()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.readFrameline() }
                     self.startPolling()
                     self.startLiveLoop()
                     // Jam the camera clock to time-of-day on connect, if enabled.
@@ -2630,6 +2884,9 @@ final class CameraModel: ObservableObject {
         let c = conn
         conn = nil
         camQueue.async { c?.close() }
+        let link = liveLink, scrub = scrubLink
+        liveQueue.async { link.conn?.close(); link.conn = nil }
+        scrubQueue.async { scrub.conn?.close(); scrub.conn = nil }
         connected = false
         statusLine = "Disconnected"
     }
@@ -2670,12 +2927,16 @@ final class CameraModel: ObservableObject {
         refreshCineStates()
     }
 
+    /// A settings poll queued before a local change would read the old values and undo
+    /// the change on screen (and in the next apply). Such results are dropped.
+    private var lastSettingsApply = Date.distantPast
     private func refreshSettingsFromCamera() {
+        let asked = Date()
         runCommandAsync { conn in
             let defc = try conn.get("defc")
             return defc
         } onResult: { [weak self] parsed in
-            guard let self, let parsed else { return }
+            guard let self, let parsed, asked >= self.lastSettingsApply else { return }
             self.loadingFromCamera = true
             defer { self.loadingFromCamera = false }
             // defc contains nested dicts (autoexp, profile, cam…) — read only
@@ -2757,20 +3018,36 @@ final class CameraModel: ObservableObject {
             self.autoSaveSweep(storedNow: Set(slots.filter { $0.id > 0 && $0.state == .stored }.map(\.id)))
             // Auto-playback: a partition that just finished recording (was WTR/TRG,
             // now stored) starts reviewing itself from the hero frame, hands-free.
+            if let rec = slots.first(where: { $0.id > 0 && ($0.state == .waitTrigger || $0.state == .postTrigger) }) {
+                let was = prev[rec.id]?.state
+                if was != .waitTrigger && was != .postTrigger { self.armedAt = Date(); self.triggeredAt = nil }
+                if rec.state == .postTrigger && self.triggeredAt == nil { self.triggeredAt = Date() }
+            } else if self.armedAt != nil {
+                self.armedAt = nil; self.triggeredAt = nil
+            }
+            let justStored = slots.first { s in
+                s.state == .stored
+                    && (prev[s.id]?.state == .waitTrigger || prev[s.id]?.state == .postTrigger)
+            }
+            // A new take in the selected partition: drop the range read while it recorded,
+            // or a quick Save / Download uses the old frames (seen on the VEO4K: 51 of 105).
+            if !self.autoPlayEnabled, let s = justStored, s.id == self.selectedCine {
+                self.refreshSelectedCineRange(resetTrim: true)
+            }
             if self.autoPlayEnabled {
-                let justStored = slots.first { s in
-                    s.state == .stored
-                        && (prev[s.id]?.state == .waitTrigger || prev[s.id]?.state == .postTrigger)
-                }
                 if let s = justStored {
                     self.selectedCine = s.id
+                    self.playbackSource = .ram(s.id)
                     self.mode = .play
-                    self.refreshSelectedCineRange(resetTrim: true)
-                    let start = self.autoPlayStartFrame
-                    // Give the range fetch a beat, then play the whole clip from there.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                        self?.playFromFrame(start)
-                    }
+                    self.playReverse = false; self.playbackSpeed = 1
+                    // Fetch the new clip's range, then play from the green flag in the current play mode.
+                    self.refreshSelectedCineRange(resetTrim: true, then: { [weak self] in
+                        guard let self else { return }
+                        let (lo, hi) = self.playbackRange
+                        let start = Int(lo + (hi - lo) * min(1, max(0, self.playStartPct)))
+                        self.goToFrame(start)
+                        self.startPlayback(from: start)
+                    })
                 }
             }
             // Keep playback range in sync for the selected stored cine.
@@ -2857,21 +3134,83 @@ final class CameraModel: ObservableObject {
     }
 
     /// Stored partitions that haven't been downloaded or saved to the CineMag yet.
+    /// "C1, C3": stored partitions not yet downloaded or saved to the CineMag.
+    var unsavedCineNames: String {
+        cines.filter { $0.id > 0 && $0.state == .stored && !savedCines.contains($0.id) }.map { "RAM \($0.id)" }
+            .joined(separator: ", ")
+    }
+
     func unsavedCineCount() -> Int {
         cines.filter { $0.id > 0 && $0.state == .stored && !savedCines.contains($0.id) }.count
     }
 
     /// Erases every recorded clip in RAM (keeps the current partition layout).
     /// Each partition re-arms afterwards.
-    func clearAllRam() {
+    func clearAllRam(then done: (() -> Void)? = nil) {
         let ids = cines.filter { $0.id > 0 }.map(\.id)
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty else { done?(); return }
         runCommandAsync { conn -> String in
             for n in ids { _ = try? conn.command("del {cine:\(n)}") }
             return "ok"
         } onResult: { [weak self] _ in
             self?.appendLog("cleared RAM: \(ids.count) partition(s)")
             self?.refreshCineStates()
+            done?()
+        }
+    }
+
+    // MARK: - Two-step erase for remote controllers
+    // A Stream Deck / panel / phone key held 1.5 s arms an erase; a Confirm press within
+    // 5 s does it. Any other command cancels. The plain /clearram, /delcine stay instant.
+    enum ArmedErase: String {
+        case clearRAM = "clearram", deleteCine = "delcine", eraseRearm = "eraseretrig"
+    }
+    @Published var armedErase: ArmedErase?
+    private var armedCine = 0
+    private var disarmWork: DispatchWorkItem?
+    /// Remote trigger keys fire on release by default (a hold arms Erase & re-arm instead).
+    @Published var triggerOnPress = UserDefaults.standard.bool(forKey: "triggerOnPress") {
+        didSet { UserDefaults.standard.set(triggerOnPress, forKey: "triggerOnPress") }
+    }
+
+    var armedLabel: String? {
+        switch armedErase {
+        case .clearRAM: return "Erase all RAM?"
+        case .deleteCine: return "Erase RAM \(armedCine)?"
+        case .eraseRearm: return "Erase RAM & re-arm?"
+        case nil: return nil
+        }
+    }
+
+    func armErase(_ what: ArmedErase) {
+        guard connected else { return }
+        armedErase = what
+        armedCine = selectedCine
+        appendLog("armed: \(armedLabel ?? "") press Confirm within 5 s")
+        disarmWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.disarmErase() }
+        disarmWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: w)
+    }
+
+    func disarmErase() {
+        disarmWork?.cancel(); disarmWork = nil
+        armedErase = nil
+    }
+
+    func confirmErase() {
+        guard let what = armedErase else { return }
+        let n = armedCine
+        disarmErase()
+        switch what {
+        case .clearRAM: clearAllRam()
+        case .deleteCine: if n > 0 { deleteCine(n) }
+        case .eraseRearm:
+            clearAllRam { [weak self] in
+                guard let self else { return }
+                self.selectedCine = 1
+                self.capture()
+            }
         }
     }
 
@@ -2926,7 +3265,7 @@ final class CameraModel: ObservableObject {
         // data channel keeps streaming instead of stalling on CPU work each
         // frame. Quality mode pulls 12-bit (P16) for banding-free gradients at
         // the cost of ~half the fps; Speed pulls 8-bit.
-        runCommandAsync { conn -> (PhantomFrame?, Data?, Int, Int) in
+        runLiveAsync(tag: quality ? "live frame (16-bit)" : "live frame (8-bit)") { conn -> (PhantomFrame?, Data?, Int, Int) in
             if quality {
                 let (d, w, h) = try conn.grabFrame16()
                 return (nil, d, w, h)
@@ -3233,6 +3572,7 @@ final class CameraModel: ObservableObject {
                 }
                 // else: a numeric/custom look tone with no EI label — leave cleanEI as-is.
             }
+            if let k = PhantomProtocol.find("wbtemp", in: adjRaw)?.doubleValue, k > 0 { self.wbTempK = Int(k.rounded()) }
             // Log-mode read-back (VEO log locks EI) — reflect what the camera booted with.
             if let lg = PhantomProtocol.find("log", in: adjRaw)?.intValue, lg != self.logMode {
                 self.logMode = lg
@@ -3286,8 +3626,16 @@ final class CameraModel: ObservableObject {
 
     // MARK: - Camera actions
 
-    func capture() {
-        let n = selectedCine
+    /// The partition Record arms: the selected one if it's free, else the first free one,
+    /// else the selected one (overwriting it; the UI asks first when it isn't saved).
+    var recordTarget: Int {
+        let free = cines.filter { $0.id > 0 && ($0.state == .ready || $0.state == .empty) }.map(\.id)
+        if free.contains(selectedCine) { return selectedCine }
+        return free.first ?? max(selectedCine, 1)
+    }
+
+    func capture(_ cine: Int? = nil) {
+        let n = cine ?? selectedCine
         savedCines.remove(n)   // about to overwrite this partition with new footage
         sendSimple("rec {cine:\(n)}", label: "capture c\(n)")
     }
@@ -3358,6 +3706,7 @@ final class CameraModel: ObservableObject {
     }
 
     func applySettings() {
+        lastSettingsApply = Date()
         // Snap to the sensor's legal grid — the camera silently rounds otherwise
         // (e.g. asking the Flex for 1920 wide yields 1792).
         loadingFromCamera = true
@@ -3383,13 +3732,13 @@ final class CameraModel: ObservableObject {
         if applyToAllCines {
             for slot in cines where slot.id > 0 {
                 if slot.state == .ready { targets.append("c\(slot.id)") }
-                else if slot.state == .postTrigger { skipped.append("C\(slot.id) (post-trigger)") }
+                else if slot.state == .postTrigger { skipped.append("RAM \(slot.id) (post-trigger)") }
             }
         } else if selectedCine > 0, selectedCine != restartCine {
             if cines.first(where: { $0.id == selectedCine })?.state == .ready {
                 targets.append("c\(selectedCine)")
             } else {
-                skipped.append("C\(selectedCine)")
+                skipped.append("RAM \(selectedCine)")
             }
         }
         if !skipped.isEmpty { appendLog("not applied to \(skipped.joined(separator: ", "))") }
@@ -3458,12 +3807,24 @@ final class CameraModel: ObservableObject {
     /// cine → STR with the frames recorded up to that instant.
     func stopAndStore() {
         let cmd: String
+        // Before the trigger `rec {cine:0}` discards the take: trigger first, and stop only once
+        // the camera shows TRG; sent straight after `trig` it still aborts (VEO4K, 1 run in 2).
+        let pre = supportsCinesVar ? cines.first { $0.id > 0 && $0.state == .waitTrigger }?.id : nil
         if supportsCinesVar {
             cmd = "rec {cine:0}"                                   // VEO: stops + stores partial
         } else if let n = activeRecordingCine {
             cmd = "set c\(n).state { STR }"                        // Flex: mark stored
         } else { return }
-        runCommandAsync { conn in try conn.command(cmd) } onResult: { [weak self] result in
+        runCommandAsync { conn in
+            if let n = pre {
+                _ = try conn.command("trig")
+                for _ in 0..<25 {
+                    if try conn.command("get c\(n).state").contains("TRG") { break }
+                    usleep(40_000)
+                }
+            }
+            return try conn.command(cmd)
+        } onResult: { [weak self] result in
             self?.appendLog("stop & store: \(result?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "?")")
             self?.refreshCineStates()
         }
@@ -3594,7 +3955,7 @@ final class CameraModel: ObservableObject {
         guard magBusy == nil, magSavingCine == nil else { return }
         let n = selectedCine
         let first = Int(inPoint), last = Int(outPoint)
-        magBusy = "Saving C\(n) → CineMag…"
+        magBusy = "Saving RAM \(n) → CineMag…"
         runCommandAsync { conn in
             try conn.command("fsave {cine:\(n), firstframe:\(first), lastframe:\(last)}", timeout: 10)
         } onResult: { [weak self] result in
@@ -3998,6 +4359,8 @@ final class CameraModel: ObservableObject {
     /// (1/N slow-mo), they combine multiplicatively (speed:2 step:3 → 1.5×),
     /// and both persist across vplay re-issues (loops keep the ramp).
     /// (`vplay {rate:}` does NOT exist on this firmware — rejected.)
+    /// A NEGATIVE step plays backwards: that is how PCC's PhVideoPlay (PhCon.dll) does
+    /// reverse — `step` = sign × frames per video frame, then a normal-order vplay.
     private func applyPlaybackSpeed(_ m: Double) {
         let speed: Int, step: Int
         if m >= 1 {
@@ -4009,7 +4372,7 @@ final class CameraModel: ObservableObject {
         } else {
             speed = max(1, Int((1 / max(m, 0.01)).rounded())); step = 1
         }
-        sendSimple("set video.play {speed:\(speed), step:\(step)}", label: nil)
+        sendSimple("set video.play {speed:\(speed), step:\(playReverse ? -step : step)}", label: nil)
     }
 
     var playbackIsMag: Bool {
@@ -4033,7 +4396,7 @@ final class CameraModel: ObservableObject {
 
     var playbackSourceLabel: String {
         switch playbackSource {
-        case .ram(let n): return "C\(n)"
+        case .ram(let n): return "RAM \(n)"
         case .mag(let idx): return "\(idx + 1)F"
         }
     }
@@ -4064,6 +4427,53 @@ final class CameraModel: ObservableObject {
     /// `from` overrides where playback begins (an absolute frame).
     private var playFullClip = false
     private var reviewLo = 0, reviewHi = 0
+    /// What Play runs through: the in→out, every marked range in turn, or the whole clip.
+    enum PlayMode: String, CaseIterable, Identifiable {
+        case range = "In→Out", allRanges = "All Ranges", wholeClip = "Whole Clip"
+        var id: String { rawValue }
+    }
+    @Published var playMode: PlayMode = .range
+    /// Plays backwards (J): the camera plays the range in reverse itself (negative
+    /// video.play.step, see applyPlaybackSpeed).
+    @Published var playReverse = false
+    private var activePlayMode: PlayMode = .range
+    private var playSeq: [(Int, Int)] = []
+    private var playSeqIndex = 0
+
+    /// All Ranges: moves to the next (or previous) range, wrapping when looping. nil = no more.
+    private func advanceSequence(backward: Bool) -> (Int, Int)? {
+        guard activePlayMode == .allRanges, !playSeq.isEmpty else { return nil }
+        var i = playSeqIndex + (backward ? -1 : 1)
+        if i < 0 || i >= playSeq.count {
+            guard loopPlayback else { return nil }
+            i = backward ? playSeq.count - 1 : 0
+        }
+        playSeqIndex = i
+        return playSeq[i]
+    }
+
+    /// J/K/L shuttle: L plays forward, J backward, pressing the same key again doubles
+    /// the speed (1×, 2×, 4×); K pauses.
+    func shuttle(_ key: Character) {
+        switch key {
+        case "k":
+            if isPlaying { stopPlayback() }
+            // K ends the shuttle: the next Play runs forward at normal speed.
+            playReverse = false
+            playbackSpeed = 1
+        case "j", "l":
+            let back = key == "j"
+            if isPlaying && playReverse == back {
+                playbackSpeed = min(playbackSpeed * 2, Double(shuttleSteps.last ?? 4))
+                return
+            }
+            playbackSpeed = 1
+            playReverse = back
+            if !isPlaying { startPlayback() }
+        default:
+            break
+        }
+    }
 
     // MARK: Offline clip playback on the Video Out monitor
 
@@ -4216,17 +4626,27 @@ final class CameraModel: ObservableObject {
         }
         playRangeRetried = false
         stopOfflinePlayback()  // camera reclaims the Video Out monitor
-        playFullClip = fullClip
+        var mode: PlayMode = fullClip ? .wholeClip : playMode
+        let seq = currentRanges.map { ($0.lo, $0.hi) }
+        if mode == .allRanges && seq.isEmpty { mode = .range }
+        activePlayMode = mode
+        playFullClip = mode == .wholeClip
         let n = selectedCine
-        let clipLo = fullClip ? Int(playbackRange.lo) : Int(inPoint)
-        let hi = fullClip ? Int(playbackRange.hi) : Int(outPoint)
+        var clipLo = Int(inPoint), hi = Int(outPoint)
+        if mode == .wholeClip { clipLo = Int(playbackRange.lo); hi = Int(playbackRange.hi) }
+        if mode == .allRanges {
+            playSeq = seq
+            let p = startFrame ?? Int(playFrame)
+            playSeqIndex = seq.firstIndex { p >= $0.0 && p <= $0.1 } ?? (playReverse ? seq.count - 1 : 0)
+            (clipLo, hi) = seq[playSeqIndex]
+        }
         // Where to begin: an explicit start frame, else the playhead if in range.
         // The camera `vplay` must START there too — otherwise SDI playback begins
         // at the clip top and the software jump is invisible.
         let start: Int = {
             if let s = startFrame { return min(max(s, clipLo), hi) }
             let p = Int(playFrame)
-            return (p >= clipLo && p < hi) ? p : clipLo
+            return (p >= clipLo && p <= hi) ? p : (playReverse ? hi : clipLo)
         }()
         // Review plays FROM the start frame and loops from there. The in/out
         // SAVE range (gold marks) is never touched here, so the stored RAM
@@ -4234,27 +4654,39 @@ final class CameraModel: ObservableObject {
         reviewLo = start; reviewHi = hi
         playFrame = Double(start)
         let startSpeed = playbackSpeed
-        sendSimple(vplayCmd(first: start, last: hi), label: "play")
-        // Always push the speed (even at 1×) so a leftover ramp from the last
-        // session can't haunt this one — step/speed persist camera-side.
+        // Always push the speed (even at 1×) so a leftover ramp or direction from the
+        // last session can't haunt this one — step/speed persist camera-side. Before the
+        // vplay, as PCC does, so a reverse play never starts forward.
         applyPlaybackSpeed(startSpeed)
+        // Forward runs start→out; reverse runs start→in, so the range ends at the start frame.
+        sendSimple(playReverse ? vplayCmd(first: mode == .wholeClip ? Int(playbackRange.lo) : clipLo, last: start) : vplayCmd(first: start, last: hi), label: "play")
         isPlaying = true
         playTask?.cancel()
         playTask = Task { [weak self] in
             guard let self else { return }
             var f = start
             var lastSpeed = startSpeed   // re-issue the SDI vplay only when this changes
+            var wasReverse = self.playReverse
             while !Task.isCancelled {
                 // Read range live each pass so in/out can move during normal playback.
-                let (playing, scrubbing, first, last, loop, eth, speed) = await MainActor.run {
-                    let r = self.playFullClip ? (self.reviewLo, self.reviewHi)
-                                              : (Int(self.inPoint), Int(self.outPoint))
+                let (playing, scrubbing, first, last, loop, eth, speed, reverse) = await MainActor.run {
+                    let r: (Int, Int)
+                    switch self.activePlayMode {
+                    // Forward loops from the hero frame; backwards runs down to the clip's first frame.
+                    case .wholeClip: r = (self.playReverse ? Int(self.playbackRange.lo) : self.reviewLo, self.reviewHi)
+                    case .range: r = (Int(self.inPoint), Int(self.outPoint))
+                    case .allRanges: r = self.playSeq[self.playSeqIndex]
+                    }
                     return (self.isPlaying, self.isScrubbing, r.0, r.1,
                             self.loopPlayback,
                             // Mag takes can't stream over Ethernet on this firmware —
                             // their playback lives on the camera/SDI side only.
-                            !self.playbackIsMag && (self.viewerSource == .ethernet || !self.sdi.isRunning),
-                            self.playbackSpeed)
+                            // Never pull stored frames over Ethernet while playing: each takes
+                            // ~1.2 s at 4K and slows EVERY command on the camera (measured on a
+                            // VEO4K: 85 ms median, stalls over 5 s), the iPad's included. Playback
+                            // follows the camera's own frame counter; the picture updates on pause.
+                            false,
+                            self.playbackSpeed, self.playReverse)
                 }
                 guard playing else { break }
                 if scrubbing {
@@ -4263,6 +4695,63 @@ final class CameraModel: ObservableObject {
                     continue
                 }
                 if f < first { f = first }
+                if reverse != wasReverse {
+                    // J/L mid-play: flip the camera's direction and roll on from here.
+                    wasReverse = reverse
+                    lastSpeed = speed
+                    await MainActor.run {
+                        self.applyPlaybackSpeed(speed)
+                        self.sendSimple(reverse ? self.vplayCmd(first: first, last: min(max(f, first), last))
+                                                : self.vplayCmd(first: min(max(f, first), last), last: last), label: nil)
+                    }
+                }
+                if reverse {
+                    if f > last { f = last }
+                    if eth {
+                        // The viewer fetches frames itself; the SDI plays backwards on its own.
+                        await self.fetchPlaybackFrame(cine: n, frame: f)
+                        await MainActor.run { self.playFrame = Double(f) }
+                        f -= speed >= 1 ? max(1, Int(speed.rounded())) : 1
+                        if speed < 1 {
+                            let extra = UInt64((1.0 / speed - 1.0) * 33_000_000)
+                            if extra > 0 { try? await Task.sleep(nanoseconds: extra) }
+                        }
+                    } else {
+                        if speed != lastSpeed {
+                            lastSpeed = speed
+                            await MainActor.run { self.applyPlaybackSpeed(speed) }
+                        }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        let fn: Int? = await withCheckedContinuation { cont in
+                            Task { @MainActor in
+                                self.runCommandAsync { conn in
+                                    PhantomProtocol.find("fn", in: try conn.get("video.play.fn"))?.intValue
+                                } onResult: { v in cont.resume(returning: v ?? nil) }
+                            }
+                        }
+                        if let fn {
+                            await MainActor.run { self.playFrame = Double(fn) }
+                            f = fn - 1
+                        } else {
+                            f -= 1
+                        }
+                    }
+                    if f < first {
+                        let stillPlaying = await MainActor.run { self.isPlaying && !Task.isCancelled }
+                        guard stillPlaying else { break }
+                        if let (nf, nl) = await MainActor.run(body: { self.advanceSequence(backward: true) }) {
+                            f = nl
+                            await MainActor.run { self.sendSimple(self.vplayCmd(first: nf, last: nl), label: nil) }
+                        } else if loop {
+                            f = last
+                            await MainActor.run { self.sendSimple(self.vplayCmd(first: first, last: last), label: nil) }
+                        } else {
+                            await MainActor.run { self.isPlaying = false }
+                            break
+                        }
+                    }
+                    continue
+                }
                 if eth {
                     await self.fetchPlaybackFrame(cine: n, frame: f)
                     await MainActor.run { self.playFrame = Double(f) }
@@ -4297,9 +4786,16 @@ final class CameraModel: ObservableObject {
                     }
                 }
                 if f > last {
+                    if let (nf, nl) = await MainActor.run(body: { self.advanceSequence(backward: false) }) {
+                        f = nf
+                        // The SDI always follows, even when the viewer shows Ethernet frames.
+                        await MainActor.run { self.sendSimple(self.vplayCmd(first: nf, last: nl), label: nil) }
+                        continue
+                    }
                     if loop {
                         f = first
-                        if !eth {
+                        do {
+                            // The SDI loops too, even when the viewer shows Ethernet frames.
                             // Camera-side playback needs a fresh vplay per loop —
                             // but NEVER after a Go Live raced past us. (speed/step
                             // persist across vplay, so the ramp carries into the loop.)
@@ -4326,11 +4822,17 @@ final class CameraModel: ObservableObject {
         isPlaying = false
         autoJumpWork?.cancel()
         playTask?.cancel(); playTask = nil
-        sendSimple("set video.play.live:1", label: "go live")
+        // On the scrub connection, so it stays in order with scrub moves (a stale scrub
+        // vplay landing after it would flip the SDI back to the clip, and vice versa).
+        sdiScrubTarget = nil
+        runOnLink(scrubLink, scrubQueue, dataChannel: false, tag: "go live", { try $0.command("set video.play.live:1") }) { _ in }
+        if playReverse { sendSimple("set video.play {speed:1, step:1}", label: nil) }
         // Re-assert shortly after — a vplay queued by the play loop can land
-        // behind the first go-live on the camera and flip it back.
+        // behind the first go-live on the camera and flip it back. Only if still
+        // live: picking a clip within that half second must win.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.sendSimple("set video.play.live:1", label: nil)
+            guard let self, self.mode == .live else { return }
+            self.runOnLink(self.scrubLink, self.scrubQueue, dataChannel: false, tag: "go live", { try $0.command("set video.play.live:1") }) { _ in }
         }
         mode = .live
         startLiveLoop()
@@ -4338,17 +4840,148 @@ final class CameraModel: ObservableObject {
 
     /// Resets the in/out trim marks to the full clip (clears any trimming).
     func clearInOut() {
+        selectedRangeID = nil
         let (lo, hi) = playbackRange
         inPoint = lo
         outPoint = hi
     }
 
+    // Marking past the other mark moves that mark to the clip edge (it used to clamp to it,
+    // so a second range's In snapped back to the first range's Out).
     func markIn() {
-        inPoint = min(playFrame, outPoint)
+        if playFrame > outPoint { outPoint = Double(max(reviewHi, Int(playFrame))) }
+        inPoint = playFrame
     }
 
     func markOut() {
-        outPoint = max(playFrame, inPoint)
+        if playFrame < inPoint { inPoint = Double(min(reviewLo, Int(playFrame))) }
+        outPoint = playFrame
+    }
+
+    // MARK: - Multiple in/out ranges
+
+    /// Ranges of the deck's RAM partition (mag takes trim on their own sheet).
+    var currentRanges: [ClipRange] { playbackIsMag ? [] : clipRanges[selectedCine] ?? [] }
+
+    /// The camera's own in/out (video.play.in/out) are read-only — they just echo the last
+    /// vplay. What a camera does take is its CineMag save range (auto.firstframe /
+    /// auto.lastframe, PCC's PhNVMSetSaveRange), so the marks go there: a save started
+    /// on the camera body uses them. One range for the whole camera, so it follows
+    /// whichever RAM clip is selected. Sent once the marks stop moving.
+    private var saveRangeTask: Task<Void, Never>?
+    private func pushSaveRange() {
+        guard connected, !playbackIsMag,
+              cines.first(where: { $0.id == selectedCine })?.state == .stored else { return }
+        saveRangeTask?.cancel()
+        saveRangeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let lo = Int(self.inPoint), hi = max(Int(self.inPoint), Int(self.outPoint))
+            self.sendSimple("set auto.firstframe \(lo)", label: nil)
+            self.sendSimple("set auto.lastframe \(hi)", label: nil)
+        }
+    }
+
+    private func syncSelectedRange() {
+        guard let id = selectedRangeID, var list = clipRanges[selectedCine],
+              let i = list.firstIndex(where: { $0.id == id }) else { return }
+        let lo = Int(inPoint), hi = Int(outPoint)
+        guard list[i].lo != lo || list[i].hi != hi else { return }
+        list[i].lo = lo; list[i].hi = hi
+        list[i].savedMac = false; list[i].savedMag = false
+        clipRanges[selectedCine] = list
+    }
+
+    /// Adds the current in→out as a new range. Nothing stays selected, so the next
+    /// I/O marks start a fresh range instead of editing this one.
+    func addRange() {
+        guard !playbackIsMag else { return }
+        selectedRangeID = nil
+        clipRanges[selectedCine, default: []].append(ClipRange(lo: Int(inPoint), hi: Int(outPoint)))
+    }
+
+    /// Selects a range: the deck's in/out become its marks and the playhead goes to its start.
+    func selectRange(_ r: ClipRange) {
+        selectedRangeID = nil         // don't let the in/out writes below edit the old selection
+        inPoint = Double(r.lo); outPoint = Double(r.hi)
+        selectedRangeID = r.id
+        goToFrame(r.lo)
+    }
+
+    /// Selects the previous (-1) or next (+1) marked range; from none selected, the first or last.
+    func selectNeighbourRange(_ step: Int) {
+        let list = currentRanges
+        guard !list.isEmpty else { return }
+        let i = list.firstIndex { $0.id == selectedRangeID }.map { $0 + step } ?? (step > 0 ? 0 : list.count - 1)
+        selectRange(list[min(list.count - 1, max(0, i))])
+    }
+
+    /// Marks the range of partition `n` spanning lo…hi saved (to the Mac or the CineMag).
+    func markRangeSaved(_ n: Int, _ lo: Int, _ hi: Int, mag: Bool) {
+        guard var list = clipRanges[n], let i = list.firstIndex(where: { $0.lo == lo && $0.hi == hi }) else { return }
+        if mag { list[i].savedMag = true } else { list[i].savedMac = true }
+        clipRanges[n] = list
+    }
+
+    /// Clear: the selected range (or the in/out when none is selected).
+    func clearCurrentRange() {
+        if let id = selectedRangeID, let r = currentRanges.first(where: { $0.id == id }) { removeRange(r) }
+        clearInOut()
+    }
+
+    /// Clear: every range of the deck's partition.
+    func clearAllRanges() {
+        clipRanges[selectedCine] = []
+        clearInOut()
+    }
+
+    func removeRange(_ r: ClipRange) {
+        clipRanges[selectedCine]?.removeAll { $0.id == r.id }
+        if selectedRangeID == r.id { selectedRangeID = nil }
+    }
+
+    /// The ranges a save works on: the marked list, or the deck's in→out if none are marked.
+    private var rangesToSave: [(Int, Int)] {
+        let list = currentRanges
+        return list.isEmpty ? [(Int(inPoint), Int(outPoint))] : list.map { ($0.lo, $0.hi) }
+    }
+
+    /// One .cine per range on the Mac, queued one after another.
+    /// `only`: one range of a given stored partition (the iPad's save dialog), else the deck's ranges.
+    func saveRangesToMac(only: (cine: Int, lo: Int, hi: Int)? = nil) {
+        if let o = only {
+            guard cines.contains(where: { $0.id == o.cine && $0.state == .stored }) else { return }
+        } else {
+            guard canSaveDeckClip else { return }
+        }
+        let n = only?.cine ?? selectedCine, ranges = only.map { [($0.lo, $0.hi)] } ?? rangesToSave
+        let frames = ranges.reduce(0) { $0 + $1.1 - $1.0 + 1 }
+        if downloadWontFit(frames: frames) {
+            let gb = Double(estimatedDownloadBytes(frames: frames)) / 1e9
+            showDownloadToast(ok: false, title: "Not enough space",
+                detail: "These ranges need ≈\(String(format: "%.1f", gb)) GB but the drive only has \(freeSpaceString).")
+            return
+        }
+        for (lo, hi) in ranges { downloadQueue.append((n, false, lo, hi)) }
+        appendLog("save ranges: queued \(ranges.count) range(s) of C\(n) → Mac")
+        pumpAutoSave()
+    }
+
+    /// Saves the picked ranges (ids from the save picker) of the deck's partition.
+    func saveRanges(_ ids: Set<UUID>, toMag: Bool) {
+        let picked = currentRanges.filter { ids.contains($0.id) }.map { ($0.lo, $0.hi) }
+        guard !picked.isEmpty else { return }
+        if toMag { saveRangesToMag(picked) }
+        else { for r in picked { saveRangesToMac(only: (selectedCine, r.0, r.1)) } }
+    }
+
+    /// One CineMag take per range, written one after another (the partition is kept).
+    func saveRangesToMag(_ only: [(Int, Int)]? = nil) {
+        guard canSaveDeckClip, magSize > 0 else { return }
+        let n = selectedCine, ranges = only ?? rangesToSave
+        for (lo, hi) in ranges { magSaveQueue.append((n, lo, hi)) }
+        appendLog("save ranges: queued \(ranges.count) range(s) of C\(n) → CineMag")
+        pumpMagSave()
     }
 
     func stopPlayback() {
@@ -4356,11 +4989,17 @@ final class CameraModel: ObservableObject {
         autoJumpWork?.cancel()
         playTask?.cancel(); playTask = nil
         sendSimple(vplayCmd(first: Int(playFrame), last: Int(playFrame)), label: "pause")
+        fetchViewerFrame(Int(playFrame))   // the Ethernet picture catches up where playback stopped
+        // Step/speed persist camera-side: don't leave a reverse or a 2×/4× shuttle for vplays
+        // that don't set them (mag, proxy). Play re-applies the chosen speed.
+        sendSimple("set video.play {speed:1, step:1}", label: nil)
     }
 
     func stepFrame(_ delta: Int) {
         if isPlaying { stopPlayback() }
-        let f = min(max(Int(playFrame) + delta, Int(inPoint)), Int(outPoint))
+        // Whole clip, not just in→out: with several ranges you step outside the marks to set the next one.
+        let (lo, hi) = playbackRange
+        let f = min(max(Int(playFrame) + delta, Int(lo)), Int(hi))
         playFrame = Double(f)
         scrub(to: f)
     }
@@ -4440,36 +5079,118 @@ final class CameraModel: ObservableObject {
     /// Auto-playback: when on, a finished recording starts playing back on its
     /// own from `autoPlayStartFrame` (absolute), so a synced robot move can be
     /// reviewed from the hero frame hands-free.
-    @Published var autoPlayEnabled = false
+    @Published var autoPlayEnabled = UserDefaults.standard.bool(forKey: "autoPlayEnabled") {
+        didSet { UserDefaults.standard.set(autoPlayEnabled, forKey: "autoPlayEnabled") }
+    }
     @Published var autoPlayStartFrame = 0
+    /// Where auto-play starts in the new clip, 0…1 (the green flag on the live timeline).
+    @Published var playStartPct = UserDefaults.standard.object(forKey: "playStartPct") as? Double ?? 0 {
+        didSet { UserDefaults.standard.set(playStartPct, forKey: "playStartPct") }
+    }
+    /// The ±jump buttons, in seconds of SDI playback time.
+    @Published var jumpSeconds = UserDefaults.standard.object(forKey: "jumpSeconds") as? Double ?? 1 {
+        didSet { UserDefaults.standard.set(jumpSeconds, forKey: "jumpSeconds") }
+    }
+    /// Shuttle bar speeds, slowest first, 1…32×.
+    @Published var shuttleSteps = UserDefaults.standard.array(forKey: "shuttleSteps") as? [Int] ?? [1, 2, 4, 8, 16, 32] {
+        didSet { UserDefaults.standard.set(shuttleSteps, forKey: "shuttleSteps") }
+    }
 
-    private var scrubFetchInFlight = false
-    private var lastScrubSend = Date.distantPast
+    /// The playback clock: the camera's SDI video system rate (1080p23.98 → 23.976).
+    var playbackFPS: Double { Self.videoSystemRate(currentVideoSystem) ?? 30 }
 
-    /// Called continuously while the playhead is dragged: keeps the SDI and
-    /// the in-app picture following the finger, throttled so the camera and
-    /// the Ethernet pipe keep up.
+    /// Jumps the playhead ±jumpSeconds (direction ±1), within the clip.
+    func jump(_ direction: Int) {
+        let frames = max(1, Int((jumpSeconds * playbackFPS).rounded()))
+        goToFrame(Int(playFrame) + direction * frames)
+    }
+
+    private var shuttleSaved: (playing: Bool, reverse: Bool, speed: Double)?
+    /// Spring shuttle: position ±k picks shuttleSteps[k-1] that way; 0 pauses.
+    func shuttle(position k: Int) {
+        guard k != 0, !shuttleSteps.isEmpty else { if isPlaying { stopPlayback() }; return }
+        let speed = Double(shuttleSteps[min(abs(k), shuttleSteps.count) - 1])
+        let back = k < 0
+        if isPlaying && playReverse == back { playbackSpeed = speed; return }
+        if isPlaying { stopPlayback() }
+        playReverse = back; playbackSpeed = speed
+        startPlayback()
+    }
+    func shuttleGrab() { shuttleSaved = (isPlaying, playReverse, playbackSpeed) }
+    /// Letting go: back to how it was playing before the shuttle (or paused).
+    func shuttleRelease() {
+        guard let s = shuttleSaved else { return }
+        shuttleSaved = nil
+        if isPlaying { stopPlayback() }
+        playReverse = s.reverse; playbackSpeed = s.speed
+        if s.playing { startPlayback() }
+    }
+
+    /// Recording buffer timing for the live timeline: when the partition armed, when it triggered.
+    @Published var armedAt: Date?
+    @Published var triggeredAt: Date?
+
+    // Scrubbing is "latest position wins": one SDI move and one picture fetch in flight
+    // at most; when each finishes it jumps to wherever the playhead is by then, skipping
+    // everything in between. (Sending every drag position queued up seconds of stale
+    // vplays behind ~0.5 s frame fetches.)
+    private var sdiScrubTarget: Int?, sdiScrubBusy = false
+    private var viewScrubTarget: Int?, viewScrubBusy = false
+
+    /// Called continuously while the playhead is dragged: the SDI and the in-app
+    /// picture follow the finger as fast as the camera answers.
+    /// While dragging only the SDI follows; the in-app picture is fetched once the
+    /// playhead rests for a moment (a stored-frame fetch slows the camera's commands,
+    /// which made the SDI lag behind the finger).
     func liveScrub(to frame: Int) {
-        let now = Date()
-        guard now.timeIntervalSince(lastScrubSend) > 0.08 else { return }
-        lastScrubSend = now
-        sendSimple(vplayCmd(first: frame, last: frame), label: nil)
-        // In-app frame preview (RAM sources only); skip if a fetch is mid-air.
-        guard !playbackIsMag, viewerSource == .ethernet || !sdi.isRunning, !scrubFetchInFlight else { return }
-        scrubFetchInFlight = true
-        let n = selectedCine
-        Task { [weak self] in
-            await self?.fetchPlaybackFrame(cine: n, frame: frame)
-            await MainActor.run { self?.scrubFetchInFlight = false }
+        sdiScrubTarget = frame
+        pumpSDIScrub()
+        restFetch?.cancel()
+        restFetch = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            self?.fetchViewerFrame(frame)
+        }
+    }
+    private var restFetch: Task<Void, Never>?
+
+    func scrub(to frame: Int) {
+        restFetch?.cancel()
+        sdiScrubTarget = frame
+        pumpSDIScrub()
+        fetchViewerFrame(frame)
+    }
+
+    /// The Ethernet picture of a stored frame (RAM only; mag frames show on the SDI).
+    private func fetchViewerFrame(_ frame: Int) {
+        guard !playbackIsMag, viewerSource == .ethernet || !sdi.isRunning else { return }
+        viewScrubTarget = frame
+        pumpViewScrub()
+    }
+
+    private func pumpSDIScrub() {
+        guard !sdiScrubBusy, let f = sdiScrubTarget else { return }
+        sdiScrubTarget = nil
+        sdiScrubBusy = true
+        let cmd = vplayCmd(first: f, last: f)
+        runOnLink(scrubLink, scrubQueue, dataChannel: false, tag: cmd, { conn in try conn.command(cmd) }) { [weak self] _ in
+            self?.sdiScrubBusy = false
+            self?.pumpSDIScrub()
         }
     }
 
-    func scrub(to frame: Int) {
-        sendSimple(vplayCmd(first: frame, last: frame), label: nil)
-        // In-app frame fetch is RAM-only; mag scrubs show on the SDI.
-        guard !playbackIsMag, viewerSource == .ethernet else { return }
+    private func pumpViewScrub() {
+        guard !viewScrubBusy, let f = viewScrubTarget else { return }
+        viewScrubTarget = nil
+        viewScrubBusy = true
         let n = selectedCine
-        Task { [weak self] in await self?.fetchPlaybackFrame(cine: n, frame: frame) }
+        Task { [weak self] in
+            await self?.fetchPlaybackFrame(cine: n, frame: f)
+            await MainActor.run {
+                self?.viewScrubBusy = false
+                self?.pumpViewScrub()
+            }
+        }
     }
 
     private func fetchPlaybackFrame(cine: Int, frame: Int) async {
@@ -4477,7 +5198,8 @@ final class CameraModel: ObservableObject {
         let g = Float(gain)
         let pk = await MainActor.run { self.focusPeaking }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            runCommandAsync { conn -> (CGImage?, PhantomFrame) in
+            // On the preview's own connection, so SDI commands never wait behind a frame.
+            runLiveAsync(tag: "playback frame \(frame)") { conn -> (CGImage?, PhantomFrame) in
                 let f = try conn.grabFrame(cine: cine, start: frame)
                 return (Debayer.halfResBGRA(frame: f, wb: wb, gain: g, peaking: pk), f)
             } onResult: { [weak self] result in
@@ -4654,7 +5376,13 @@ final class CameraModel: ObservableObject {
         downloadStatus = "Connecting…"
         magOpResult = nil
         magDownloadingTake = take.id
-        let stem = take.name.isEmpty ? "Mag_\(take.label)" : take.name.replacingOccurrences(of: "/", with: "-")
+        var stem = take.name.isEmpty ? "Mag_\(take.label)" : take.name.replacingOccurrences(of: "/", with: "-")
+        if nameDownloadsFromTakeNames, take.triggerSecs > 0,
+           let given = takeNames["\(take.triggerSecs)-\(take.frames)"] {
+            let clean = given.components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters))
+                .joined(separator: "-").trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+            if !clean.isEmpty { stem = String(clean.prefix(120)) }
+        }
         let dest = destinationURL(defaultBase: stem, ext: "cine")
         let name = dest.lastPathComponent
         Thread.detachNewThread { [weak self] in
@@ -4982,6 +5710,7 @@ final class CameraModel: ObservableObject {
                             || (slot.map { (rangeFirst ?? .min) <= $0.firstFrame && (rangeLast ?? .max) >= $0.lastFrame } ?? true)
                         if coversAll { self.savedCines.insert(n) }
                     }
+                    if ok, let rf = rangeFirst, let rl = rangeLast { self.markRangeSaved(n, rf, rl, mag: false) }
                     if ok {
                         self.writeClipSidecars(url: dest, cine: meta, md5: md5Final, first: first, last: last)
                     }
@@ -5380,7 +6109,7 @@ final class CameraModel: ObservableObject {
     // MARK: - Plumbing
 
     private func sendSimple(_ cmd: String, label: String?) {
-        runCommandAsync { conn in
+        runCommandAsync(tag: cmd) { conn in
             try conn.command(cmd)
         } onResult: { [weak self] result in
             if let label {
@@ -5391,10 +6120,13 @@ final class CameraModel: ObservableObject {
 
     /// Runs work on the serial camera queue, delivers the result on the main actor.
     /// Errors are logged and delivered as nil.
-    private func runCommandAsync<T>(_ work: @escaping (CameraConnection) throws -> T,
+    private func runCommandAsync<T>(tag: String? = nil, _ work: @escaping (CameraConnection) throws -> T,
                                     onResult: @escaping (T?) -> Void) {
         guard let conn else { onResult(nil); return }
+        let queued = Date()
         camQueue.async { [weak self] in
+            let started = Date()
+            defer { Self.logSlow(tag, queued: queued, started: started) }
             do {
                 let result = try work(conn)
                 Task { @MainActor in
@@ -5415,6 +6147,48 @@ final class CameraModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Runs a live-preview grab on the preview's own connection (opened on first use,
+    /// reopened after an error), so control commands never wait behind a frame.
+    private func runLiveAsync<T>(tag: String, _ work: @escaping (CameraConnection) throws -> T,
+                                 onResult: @escaping (T?) -> Void) {
+        runOnLink(liveLink, liveQueue, dataChannel: true, tag: tag, work, onResult: onResult)
+    }
+
+    private func runOnLink<T>(_ link: LiveLink, _ queue: DispatchQueue, dataChannel: Bool, tag: String,
+                              _ work: @escaping (CameraConnection) throws -> T,
+                              onResult: @escaping (T?) -> Void) {
+        guard connected else { onResult(nil); return }
+        let host = self.host, queued = Date()
+        queue.async { [weak self] in
+            let started = Date()
+            defer { Self.logSlow(tag, queued: queued, started: started) }
+            do {
+                if link.conn == nil || link.conn?.host != host {
+                    link.conn?.close()
+                    let c = CameraConnection(host: host)
+                    try c.connect()
+                    if dataChannel { try c.startDataChannel() }
+                    link.conn = c
+                }
+                let result = try work(link.conn!)
+                Task { @MainActor in onResult(result) }
+            } catch {
+                link.conn?.close(); link.conn = nil
+                Thread.sleep(forTimeInterval: 1)   // don't spin reconnecting while the camera is away
+                Task { @MainActor in self?.appendLog("\(tag): \(error)"); onResult(nil) }
+            }
+        }
+    }
+
+    /// Lag debugging: any camera-queue job that waited or ran over 150 ms goes to stderr,
+    /// e.g. "slow camera job: waited 412 ms, ran 3 ms: set defc.rate 1000".
+    nonisolated private static func logSlow(_ tag: String?, queued: Date, started: Date) {
+        let wait = started.timeIntervalSince(queued) * 1000, run = Date().timeIntervalSince(started) * 1000
+        guard wait > 150 || run > 150 else { return }
+        FileHandle.standardError.write(Data(String(format: "%@ slow camera job: waited %.0f ms, ran %.0f ms: %@\n",
+            ISO8601DateFormatter().string(from: Date()), wait, run, tag ?? "(other)").utf8))
     }
 
     private func connectionLost() {

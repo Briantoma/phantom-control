@@ -32,7 +32,9 @@ public final class XimgReceiver {
     private static let BIOCSBLEN     = ioc(IOC_IN | IOC_OUT, 102, 4)                              // _IOWR('B',102,u_int)
     private static let BIOCSETIF     = ioc(IOC_IN, 108, UInt(MemoryLayout<ifreq>.size))           // _IOW('B',108,struct ifreq)
     private static let BIOCIMMEDIATE = ioc(IOC_IN, 112, 4)                                        // _IOW('B',112,u_int)
+    #if os(macOS)
     private static let BIOCSETF      = ioc(IOC_IN, 103, UInt(MemoryLayout<bpf_program>.size))     // _IOW('B',103,struct bpf_program)
+    #endif
     private static let BIOCSHDRCMPLT = ioc(IOC_IN, 117, 4)                                        // _IOW('B',117,u_int)
     private static let BIOCFLUSH     = ioc(IOC_VOID, 104, 0)                                      // _IO('B',104)
     private static let BIOCGBLEN     = ioc(IOC_OUT, 102, 4)                                       // _IOR('B',102,u_int)
@@ -129,6 +131,10 @@ public final class XimgReceiver {
 
     /// Installs a BPF program: accept iff EtherType == 0x88B7 AND dst MAC == ours.
     private func installFilter() throws {
+        #if !os(macOS)
+        // No BPF on iPadOS: the caller falls back to the TCP image path.
+        throw PhantomError.socketError("10 GbE fast path needs macOS")
+        #else
         let m = nic.mac
         let macHi = (UInt32(m[0]) << 24) | (UInt32(m[1]) << 16) | (UInt32(m[2]) << 8) | UInt32(m[3])
         let macLo = (UInt32(m[4]) << 8) | UInt32(m[5])
@@ -149,6 +155,7 @@ public final class XimgReceiver {
                 throw PhantomError.socketError("BIOCSETF errno \(errno)")
             }
         }
+        #endif
     }
 
     /// Discards any packets buffered in the kernel — call between batches so a

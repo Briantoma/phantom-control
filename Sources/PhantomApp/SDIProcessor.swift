@@ -11,7 +11,7 @@ import SwiftUI
 final class SDIProcessor: NSObject, ObservableObject {
     struct Tools: Equatable {
         var falseColor = false
-        var falseColorMode = "arri"       // arri / spectrum / elzone
+        var falseColorMode = "arri"       // arri / spectrum
         var showLegend = true             // band legend with false color
         var peaking = false
         var peakingThreshold: Double = 0.3  // lower = more edges highlighted
@@ -28,7 +28,7 @@ final class SDIProcessor: NSObject, ObservableObject {
     }
 
     static let falseColorModes: [(id: String, name: String)] =
-        [("arri", "ARRI"), ("spectrum", "Spectrum"), ("elzone", "EL Zone")]
+        [("arri", "ARRI"), ("spectrum", "Spectrum")]
 
     /// Legend bands (label, IRE/stop range, swatch) for the active mode.
     static func falseColorLegend(_ mode: String) -> [(String, String, Color)] {
@@ -40,19 +40,6 @@ final class SDIProcessor: NSObject, ObservableObject {
                 ("Mid", "50", .green),
                 ("Shadow", "25", Color(red: 0.2, green: 0.4, blue: 1)),
                 ("Crush", "0", Color(red: 1, green: 0.2, blue: 0.8)),
-            ]
-        case "elzone":
-            return [
-                ("Over", "100", .white),
-                ("+2", "82–95", Color(red: 1, green: 0.3, blue: 0)),
-                ("+1", "70–82", .orange),
-                ("Mid+", "58–70", Color(red: 0.8, green: 0.9, blue: 0)),
-                ("18% grey", "50–58", Color(white: 0.5)),
-                ("Mid−", "42–50", .green),
-                ("−1", "30–42", Color(red: 0, green: 0.7, blue: 1)),
-                ("−2", "18–30", Color(red: 0.2, green: 0.2, blue: 1)),
-                ("−3", "9–18", .purple),
-                ("Under", "0–9", .black),
             ]
         default: // ARRI
             return [
@@ -233,7 +220,6 @@ final class SDIProcessor: NSObject, ObservableObject {
     private static let falseColorCubes: [String: CIFilter] = [
         "arri": buildFalseColorCube(arriBand),
         "spectrum": buildFalseColorCube(spectrumBand),
-        "elzone": buildFalseColorCube(elZoneBand),
     ]
     private static func falseColorCube(_ mode: String) -> CIFilter {
         falseColorCubes[mode] ?? falseColorCubes["arri"]!
@@ -283,23 +269,6 @@ final class SDIProcessor: NSObject, ObservableObject {
     private static func spectrumBand(_ l: Float) -> (Float, Float, Float) {
         let hue = (1 - max(0, min(1, l))) * 300.0   // 300° magenta … 0° red
         return hsvToRGB(hue, 1, 1)
-    }
-
-    // EL-Zone-style stops: black (under) → grey (middle) → white (over).
-    private static func elZoneBand(_ l: Float) -> (Float, Float, Float) {
-        switch l {
-        case ..<0.025: return (0, 0, 0)            // under / clip black
-        case ..<0.09:  return (0.5, 0.0, 0.7)      // −3: purple
-        case ..<0.18:  return (0.2, 0.2, 1.0)      // −2: blue
-        case ..<0.30:  return (0.0, 0.7, 1.0)      // −1: cyan
-        case ..<0.42:  return (0.0, 0.8, 0.3)      // mid−: green
-        case ..<0.50:  return (0.5, 0.5, 0.5)      // 18% grey
-        case ..<0.58:  return (0.6, 0.85, 0.0)     // mid+: yellow-green
-        case ..<0.70:  return (0.9, 0.9, 0.0)      // +1: yellow
-        case ..<0.82:  return (1.0, 0.6, 0.0)      // +2: orange
-        case ..<0.95:  return (1.0, 0.25, 0.0)     // +3: red-orange
-        default:       return (1, 1, 1)            // over / clip white
-        }
     }
 
     private static func hsvToRGB(_ h: Float, _ s: Float, _ v: Float) -> (Float, Float, Float) {

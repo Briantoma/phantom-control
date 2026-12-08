@@ -1,0 +1,77 @@
+{
+  "Name": "Phantom Control",
+  "Version": "1.0.0.0",
+  "Author": "Oz Color",
+  "Description": "Transport, in/out ranges, saving and trigger for Phantom Control, through its local remote on 127.0.0.1:8989.",
+  "URL": "https://github.com/Briantoma/phantom-control",
+  "UUID": "fr.oz-color.phantomcontrol",
+  "Icon": "imgs/plugin",
+  "Category": "Phantom Control",
+  "CategoryIcon": "imgs/category",
+  "CodePath": "bin/plugin.js",
+  "Nodejs": {
+    "Version": "24"
+  },
+  "PropertyInspectorPath": "pi/index.html",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "7.1"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "14"
+    }
+  ],
+  "Actions": [
+    {
+      "UUID": "fr.oz-color.phantomcontrol.command",
+      "Name": "Phantom Command",
+      "Tooltip": "Play/pause, mark in/out, ranges, save, step, trigger, live, erase (hold) and confirm",
+      "Icon": "imgs/action",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Image": "imgs/key",
+          "TitleAlignment": "middle",
+          "FontSize": 13
+        },
+        {
+          "Image": "imgs/keyOn",
+          "TitleAlignment": "middle",
+          "FontSize": 13
+        }
+      ]
+    },
+    {
+      "UUID": "fr.oz-color.phantomcontrol.jog",
+      "Name": "Phantom Jog",
+      "Tooltip": "Turn to step frames, push to play or pause",
+      "Icon": "imgs/action",
+      "Controllers": [
+        "Encoder"
+      ],
+      "Encoder": {
+        "layout": "$B1",
+        "Icon": "imgs/dial",
+        "TriggerDescription": {
+          "Rotate": "Step frames",
+          "Push": "Play / Pause"
+        }
+      },
+      "States": [
+        {
+          "Image": "imgs/dial"
+        }
+      ]
+    }
+  ],
+  "Profiles": [
+    {
+      "Name": "profiles/Phantom Control",
+      "DeviceType": 0
+    }
+  ]
+}

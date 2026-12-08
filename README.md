@@ -39,6 +39,44 @@ Also in this package:
 | `PhantomCore` | the camera-protocol + `.cine` read/write/debayer library |
 | `LANVideoStream` | app-agnostic SDI → H.264 → WebCodecs LAN streamer |
 
+## No camera at hand?
+
+Click **Demo** next to Connect. The app starts a built-in demo camera on this Mac (127.0.0.1)
+with a recorded 300-frame clip in C1, an empty C2 to record into (Record, then Trigger), and a
+CineMag, so ranges, playback, downloads and saves can all be tried.
+
+## Tangent panels
+
+The app connects by itself to Tangent Hub (Element, Wave, Ripple) or to
+[Panel Hub](https://github.com/Oz-Color/PanelHub) (Blackmagic Micro Color Panel) on this Mac.
+It publishes its controls as "Phantom Control": transport, J/K/L, jog/shuttle, marks, ranges,
+play modes, saving, trigger, Go Live, and knobs for frame rate, shutter angle, EI, playback
+speed and playhead. Lay them out in Tangent Mapper (Element) or Panel Hub's Mapping (Micro;
+Panel Hub ships a ready-made preset). Test without a panel: `python3 tools/test_tangent.py`
+(see the file for the port setup).
+
+## Stream Deck plugin
+
+`StreamDeck/fr.oz-color.phantomcontrol.sdPlugin` drives the app through its local remote
+(127.0.0.1:8989, no token needed on the same Mac):
+
+- **Phantom Command** key: Play/Pause, Mark In/Out, Add Range, Save Ranges → Mac / CineMag,
+  step ±1 / ±10 frames, J/K/L shuttle, play mode (In→Out / All Ranges / Whole Clip),
+  Clear In/Out, Trigger, Go Live. Pick one in the key's settings.
+- **Phantom Jog** (Stream Deck +): turn to step frames, push to play or pause.
+
+Install: `cd StreamDeck && ditto -c -k --keepParent fr.oz-color.phantomcontrol.sdPlugin "../build/Phantom Control.streamDeckPlugin"`,
+then open the `.streamDeckPlugin` file. Test without hardware: click **Demo** in the app,
+then `node StreamDeck/test_plugin.js`.
+
+## iPad (Phantom Pad)
+
+`iPad/` is a native iPad controller with no picture: watch the camera's SDI output. It sets frame rate, shutter angle, resolution and EI; records and triggers; plays on the SDI output with the three play modes, J/K/L, reverse and loop; marks in/out ranges; and saves them to the CineMag or as `.cine` files on the iPad (Files app, On My iPad › Phantom Pad). Type the camera's IP; "Demo camera" works without one.
+
+Used with the Mac at the same time, paste the Mac's remote address (`http://<mac-ip>:8989/<token>`) into Mac link: the Mac then holds the ranges and both sides see the same list. Ranges marked while the Mac is out of reach are added to the Mac's when the link comes back.
+
+Build: `cd iPad && xcodegen && open PhantomPad.xcodeproj` (needs [XcodeGen](https://github.com/yonaskolb/XcodeGen)). `tools/PadTest` checks the iPad model against the Mac app's demo camera without a simulator.
+
 ## Cameras it's been used with
 
 Phantom **Flex** (2K), **Flex 4K**, **VEO 4K PL RLS**, and **CineStation IV**.

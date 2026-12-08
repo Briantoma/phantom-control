@@ -80,10 +80,10 @@ final class AppTheme: ObservableObject {
         didSet { UserDefaults.standard.set(keepViewerDark, forKey: Self.viewerDarkKey) }
     }
 
+    // The appearance options were dropped: every window is dark, like the iPad app.
     private init() {
-        let raw = UserDefaults.standard.string(forKey: Self.brightnessKey) ?? UIBrightness.dark.rawValue
-        brightness = UIBrightness(rawValue: raw) ?? .dark
-        keepViewerDark = UserDefaults.standard.object(forKey: Self.viewerDarkKey) as? Bool ?? true
+        brightness = .dark
+        keepViewerDark = true
     }
 
     /// Themed chrome grey. Drop-in for a former `Color(white: v)`.
@@ -113,25 +113,4 @@ struct ThemedScheme: ViewModifier {
 
 extension View {
     func themed() -> some View { modifier(ThemedScheme()) }
-}
-
-/// Window ▸ Appearance. A `Commands` struct rather than an inline
-/// `CommandGroup` because it needs `@ObservedObject` to redraw the checkmarks
-/// when the brightness changes — property wrappers can't live in a
-/// `CommandsBuilder` closure.
-struct AppearanceCommands: Commands {
-    @ObservedObject var theme: AppTheme
-
-    var body: some Commands {
-        CommandGroup(after: .windowArrangement) {
-            Divider()
-            Picker("Interface Brightness", selection: $theme.brightness) {
-                ForEach(UIBrightness.allCases) { b in
-                    Text(b.label).tag(b)
-                }
-            }
-            Toggle("Keep Viewer Dark", isOn: $theme.keepViewerDark)
-                .help("Keeps the image area's surround dark even in a light interface. Judging exposure and colour against a bright surround misleads the eye.")
-        }
-    }
 }

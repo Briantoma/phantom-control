@@ -3,7 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "PhantomControl",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
+    // The iPad app (iPad/) uses the camera library through this product.
+    products: [.library(name: "PhantomCore", targets: ["PhantomCore"])],
     targets: [
         .target(name: "PhantomCore"),
         // App-agnostic low-latency SDI→H.264→WebCodecs LAN streamer. No Phantom

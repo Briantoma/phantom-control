@@ -144,7 +144,7 @@ Three toggles on the viewer toolbar handle each triggered take for you, so you c
 
 - **Play / Pause** — **P**.
 - **Step one frame** — **←** / **→**.
-- **Go Live** — **L** (return to the live image).
+- **Go Live** — **⇧L** (return to the live image).
 - **Mark In** — **I**; **Mark Out** — **O**. This sets the keeper region that gets saved/downloaded.
 - **Reset In/Out** — clears the marks back to the full clip.
 - **Go to frame** — type a frame number to jump.
@@ -448,12 +448,14 @@ Single keys — no modifier needed. (Plain keys automatically yield to text fiel
 |---|---|
 | **Space** | Trigger |
 | **C** | Capture / store the take |
-| **L** | Go Live |
+| **⇧L** | Go Live |
+| **J / K / L** | Play backward / pause / play forward (press J or L again for 2×, 4×) |
 | **P** | Play / Pause |
 | **⇧P** | Play the whole clip from the hero frame |
 | **← / →** | Step one frame back / forward |
 | **I** | Mark In |
 | **O** | Mark Out |
+| **M** | Add the in→out as a range |
 | **⌘1 … ⌘9** | Select Cine 1 … 9 in RAM |
 
 ### Monitoring tools

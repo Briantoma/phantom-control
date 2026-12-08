@@ -67,6 +67,7 @@ struct PhantomControlApp: App {
                     }
                     // Local HTTP remote for Stream Deck buttons.
                     model.startRemote()
+                    model.startTangent()
                 }
         }
         .commands {
@@ -87,23 +88,22 @@ struct PhantomControlApp: App {
                     openWindow(id: "clips")
                 }
                 .keyboardShortcut("b", modifiers: .command)
-                Button("CineStation…") {
-                    openWindow(id: "cinestation")
-                }
-                Divider()
-                Button("Camera Console…") {
-                    openWindow(id: "camera-console")
-                }
-                .keyboardShortcut("k", modifiers: [.command, .shift])
                 Button("Image Tools…") {
                     openWindow(id: "image-tools")
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
             }
-            // Appearance lives in the Window menu, next to the other
-            // window-arrangement items — the same place Photoshop keeps
-            // interface brightness.
-            AppearanceCommands(theme: AppTheme.shared)
+            CommandGroup(after: .windowArrangement) {
+                Divider()
+                Button("CineMag") { openWindow(id: "cinemag-manager") }
+                Button("CineStation") { openWindow(id: "cinestation") }
+                Button("Project Clips") { openWindow(id: "clips") }
+                Divider()
+                Button("Log") { openWindow(id: "log") }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                Button("Camera Console") { openWindow(id: "camera-console") }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+            }
             CommandGroup(replacing: .help) {
                 Button("Phantom Control Help") { Self.openHelp() }
                     .keyboardShortcut("?", modifiers: .command)
@@ -113,6 +113,16 @@ struct PhantomControlApp: App {
                     .disabled(!model.connected)
             }
         }
+
+        Settings {
+            SettingsView()
+                .environmentObject(model)
+        }
+
+        Window("Log", id: "log") {
+            LogView().environmentObject(model)
+        }
+        .defaultSize(width: 720, height: 420)
 
         // External monitor mirror of the processed feed (HDMI / second display) —
         // flip / false color / peaking / guides; double-click for true full screen.
@@ -247,5 +257,20 @@ enum CineFileOpener {
                 openWindow(value: url)
             }
         }
+    }
+}
+
+/// Window ▸ Log: the app's activity log, newest at the bottom.
+struct LogView: View {
+    @EnvironmentObject var model: CameraModel
+    var body: some View {
+        ScrollViewReader { proxy in
+            List(Array(model.log.enumerated()), id: \.offset) { i, line in
+                Text(line).font(.body.monospaced()).textSelection(.enabled).id(i)
+            }
+            .onAppear { proxy.scrollTo(model.log.count - 1) }
+            .onChange(of: model.log.count) { _, n in proxy.scrollTo(n - 1) }
+        }
+        .preferredColorScheme(.dark)
     }
 }

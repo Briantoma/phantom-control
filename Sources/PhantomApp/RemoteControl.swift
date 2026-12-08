@@ -24,6 +24,10 @@ struct RemoteResponse {
 /// Endpoints: / /status /frame(JPEG) /stream(MJPEG video) /trigger /capture
 /// /live /play /pause /proxy /download /seek/<frame> /markin /markout
 /// /resetinout /selectcine/<n> /rate/<n> /shutter/<deg> /res/<w>/<h>
+/// /step/<±n> /addrange /putrange/<cine>/<in>/<out> /delrange/<cine>/<in>/<out> /saverange/<cine>/<in>/<out> /rangesmac /rangesmag /playmode/<range|all|clip> /shuttle/<j|k|l> /demo
+/// /arm/<clearram|delcine|eraseretrig> /confirm /disarm (two-step erase)
+/// /prodarea/<x>/<y>/<w>/<h>/<on> /takename/<secs-frcount>/<name>
+/// /guide/custom/<id>/<ratio×1000> /guide/offset/<id>/<x%>/<y%>
 /// /preset/<name> /autosave[/on|/off] /partitions/<n> /clearram /blackref /wb
 final class RemoteControl {
     let port: UInt16
@@ -330,6 +334,12 @@ h3{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#888;margin:
 .wide{width:100%;height:46px;font-size:15px;font-weight:700;background:var(--card2)}
 .wide.on{background:var(--green)}
 .wide.danger{background:#3a1518;color:#ff6b6b;border:1px solid #5a2025}
+.holding{background-image:linear-gradient(90deg,rgba(255,80,80,.55) var(--p,0%),transparent var(--p,0%))!important}
+#cbar{position:fixed;left:0;right:0;bottom:0;z-index:99;display:none;gap:10px;padding:12px;background:#1a0b0c;border-top:2px solid #ff4d4d}
+#cbar.on{display:flex}
+#cbar button{flex:1;font-size:18px;padding:16px;border-radius:10px;border:0}
+#cbar #cok{background:#d92b2b;color:#fff;font-weight:700;animation:blink .6s step-end infinite}
+@keyframes blink{50%{opacity:.45}}
 .stopstore{background:#1d7a3e;color:#fff;animation:pulse 1.2s infinite}
 /* trigger-position segmented control (LIVE tab) */
 .trigpos{margin:10px 0}
@@ -482,6 +492,7 @@ input[type=range]:disabled::-webkit-slider-thumb{border-color:#555;background:#8
 .foot{margin-top:14px;font-size:12px;color:#888;min-height:30px;white-space:pre-line}
 </style></head>
 <body>
+<div id="cbar"><button id="cok"></button><button id="cno">Cancel</button></div>
 <div class="hdr"><div class="dot" id="dot"></div><div class="title" id="camtitle">Phantom</div><div class="temps" id="temps"></div></div>
 
 <div class="scroll">
@@ -494,7 +505,7 @@ input[type=range]:disabled::-webkit-slider-thumb{border-color:#555;background:#8
    <div class="previewoff">SDI preview unavailable<br><small>switch the laptop's Viewer to SDI</small></div>
    <button class="fsbtn" onclick="toggleFS()">⛶</button>
   </div>
-  <button class="trigger" id="trig" onclick="act('trigger')">TRIGGER</button>
+  <button class="trigger" id="trig" onpointerdown="if(last.triggerOnPress)act('trigger')" onclick="if(!last.triggerOnPress)act('trigger')">TRIGGER</button>
   <button class="wide stopstore" id="stopstore" onclick="act('stopstore')" style="display:none">■ Stop &amp; Save Recording</button>
   <div class="row">
    <button onclick="capture()">Capture</button>
@@ -641,7 +652,7 @@ input[type=range]:disabled::-webkit-slider-thumb{border-color:#555;background:#8
   <button class="wide" id="autosave" onclick="act('autosave')">Auto-save: …</button>
   <h3>Partitions</h3>
   <div class="setrow"><label>Count</label><select id="partsel" onchange="setParts(this.value)"></select></div>
-  <button class="wide danger" onclick="clearRam()">🗑 Clear RAM — erase all clips</button>
+  <button class="wide danger" id="clrbtn">🗑 Clear RAM — hold to erase all clips</button>
   <div class="hint">Clear RAM wipes every recorded clip but keeps the current partition count. Changing the count also erases RAM.</div>
  </div>
 
@@ -657,7 +668,7 @@ input[type=range]:disabled::-webkit-slider-thumb{border-color:#555;background:#8
 
 <!-- floating side menus for full-screen video mode (one per tab) -->
 <div class="fsmenu" id="fsm-live">
- <button class="trig" onclick="act('trigger')"><span class="ic">⏺</span>TRIGGER</button>
+ <button class="trig" onpointerdown="if(last.triggerOnPress)act('trigger')" onclick="if(!last.triggerOnPress)act('trigger')"><span class="ic">⏺</span>TRIGGER</button>
  <button onclick="act('live')"><span class="ic">●</span>Live</button>
  <button class="exit" onclick="toggleFS()"><span class="ic">⤡</span>Exit</button>
 </div>
@@ -690,7 +701,21 @@ let curTab='live', presetKey='', last={};
 function send(p){return fetch(p,{cache:'no-store'}).catch(()=>{});}
 function act(p){return send(p).then(()=>poll());}
 function setRes(v){act('res/'+v);}
-function setParts(v){if(confirm('Re-partition to '+v+'? This ERASES all clips in RAM.'))act('partitions/'+v);}
+function setParts(v){askConfirm('Erase RAM, '+v+' partitions',()=>act('partitions/'+v),
+ ()=>{if(last.partitionCount)$('partsel').value=last.partitionCount;});}
+// Erase jobs: hold 1.5 s to arm, then a Confirm button for 5 s (same rule as the Stream Deck and panels).
+let cTimer=null,cCancel=null;
+function askConfirm(label,fn,onCancel){
+ closeConfirm(true);
+ const bar=$('cbar');$('cok').textContent='Confirm: '+label;cCancel=onCancel||null;
+ $('cok').onclick=()=>{closeConfirm(false);fn();};
+ $('cno').onclick=()=>closeConfirm(true);
+ bar.classList.add('on');cTimer=setTimeout(()=>closeConfirm(true),5000);
+}
+function closeConfirm(cancelled){
+ clearTimeout(cTimer);cTimer=null;$('cbar').classList.remove('on');
+ const c=cCancel;cCancel=null;if(cancelled&&c)c();
+}
 function customRate(){const v=prompt('Frame rate in fps (e.g. 600):',last.rate||'');
  if(v&&+v>0)act('rate/'+Math.round(+v));}
 function customShutter(){const v=prompt('Shutter angle in degrees (1–359):',last.shutter||'');
@@ -698,9 +723,7 @@ function customShutter(){const v=prompt('Shutter angle in degrees (1–359):',la
 function blackRef(){if(confirm('Run Black Reference? The image goes black for a moment — don\'t do this mid-take.'))act('blackref');}
 function clearRam(){
  const un=(last.cines||[]).filter(c=>c.state==='stored'&&!c.saved).length;
- const msg=un?('⚠️ '+un+' clip(s) have NOT been downloaded yet. Erase ALL clips in RAM anyway?')
-             :'Erase ALL recorded clips in RAM? This cannot be undone.';
- if(confirm(msg))act('clearram');}
+ askConfirm(un?('erase all RAM ('+un+' not saved!)'):'erase all RAM',()=>act('clearram'));}
 let fs=false;
 function toggleFS(){fs=!fs;document.body.classList.toggle('fs',fs);updateFSMenu();previewStart();}
 function updateFSMenu(){
@@ -931,15 +954,16 @@ function capture(){
  act('capture');
 }
 function clearCine(c){
- const msg=(c.state==='stored'&&!c.saved)
-  ? c.label+' has NOT been downloaded yet. Clear and lose it?'
-  : 'Clear '+c.label+'?';
- if(confirm(msg))act('delcine/'+c.id);
+ askConfirm('erase '+c.label+((c.state==='stored'&&!c.saved)?' (not saved!)':''),()=>act('delcine/'+c.id));
 }
-function attachLongPress(el,fn){
- let t=null;
- const start=()=>{el._lp=false;t=setTimeout(()=>{el._lp=true;fn();},550);};
- const cancel=()=>{if(t){clearTimeout(t);t=null;}};
+// Long press; with ms set, the element fills red while held.
+function attachLongPress(el,fn,ms){
+ let t=null,iv=null;
+ const end=()=>{clearInterval(iv);iv=null;el.classList.remove('holding');el.style.removeProperty('--p');};
+ const start=()=>{el._lp=false;const t0=Date.now(),d=ms||550;
+  if(ms){el.classList.add('holding');iv=setInterval(()=>el.style.setProperty('--p',Math.min(100,(Date.now()-t0)/d*100)+'%'),40);}
+  t=setTimeout(()=>{end();el._lp=true;fn();},d);};
+ const cancel=()=>{if(t){clearTimeout(t);t=null;}end();};
  el.addEventListener('touchstart',start,{passive:true});
  el.addEventListener('touchmove',cancel,{passive:true});
  el.addEventListener('touchend',cancel);
@@ -963,11 +987,12 @@ function buildStrip(el,s,dimNonStored){
   }
   if(c.id>0){
    d.onclick=()=>{if(d._lp){d._lp=false;return;}act('selectcine/'+c.id);};
-   attachLongPress(d,()=>clearCine(c));
+   attachLongPress(d,()=>clearCine(c),1500);
   }
   return d;}));
 }
 
+attachLongPress($('clrbtn'),clearRam,1500);
 async function poll(){
  try{
   const s=await(await fetch('status',{cache:'no-store'})).json();

@@ -827,6 +827,10 @@ struct CineStationView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 4))
             VStack(alignment: .leading, spacing: 1) {
                 Text(take.detail).font(.callout)
+                if let name = cam.takeName(take) {
+                    Label(name, systemImage: "ipad").font(.body.weight(.semibold)).lineLimit(1)
+                        .help("Name given on the iPad (change it there)")
+                }
                 if !take.subline.isEmpty {
                     Text(take.subline).font(.caption).foregroundStyle(.secondary)
                 }

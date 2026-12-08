@@ -1,0 +1,35 @@
+# iPad controller for Phantom cameras. Generate the Xcode project with:  cd iPad && xcodegen
+name: PhantomControl
+options:
+  bundleIdPrefix: com.ozcolor
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  PhantomControl:
+    path: ..
+targets:
+  PhantomPad:
+    type: application
+    platform: iOS
+    sources: [PhantomPad]
+    dependencies:
+      - package: PhantomControl
+        product: PhantomCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ozcolor.phantomcontrol
+        PRODUCT_NAME: Phantom Control
+        DEVELOPMENT_TEAM: 8HMFSMY38P
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "2"
+    info:
+      path: PhantomPad/Info.plist
+      properties:
+        CFBundleDisplayName: Phantom Control
+        CFBundleShortVersionString: "1.0"
+        NSLocalNetworkUsageDescription: Phantom Control talks to your Phantom camera and to Phantom Control on your Mac over the local network.
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown]
+        ITSAppUsesNonExemptEncryption: false

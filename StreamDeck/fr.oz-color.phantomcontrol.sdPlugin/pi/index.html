@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 4px 12px 12px 4px; background: #2d2d2d; color: #d8d8d8;
+         font: 13px -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+  .row { display: flex; align-items: center; margin: 8px 0; }
+  .row > label { width: 96px; flex: none; text-align: right; padding-right: 10px; color: #9a9a9a; }
+  select { flex: 1; background: #3d3d3d; color: #e6e6e6; border: none; border-radius: 3px; padding: 4px 6px; font: inherit; }
+  .note { margin: 6px 0 0 106px; color: #8a8a8a; font-size: 11.5px; line-height: 1.35; }
+</style>
+</head>
+<body>
+  <div class="row" id="cmdRow"><label>Command</label><select id="cmd"></select></div>
+  <div class="note" id="note">Phantom Control must be running on this Mac.</div>
+<script>
+// Labels for the plugin's commands (keys must match COMMANDS in bin/plugin.js).
+const CMDS = [['playpause', 'Play / Pause'], ['markin', 'Mark In'], ['markout', 'Mark Out'],
+              ['addrange', 'Add Range'], ['rangesmac', 'Save Ranges → Mac'], ['rangesmag', 'Save Ranges → CineMag'],
+              ['back1', 'Step back 1 frame'], ['fwd1', 'Step forward 1 frame'],
+              ['back10', 'Back 10 frames'], ['fwd10', 'Forward 10 frames'],
+              ['resetinout', 'Clear In/Out'], ['shuttlej', 'Shuttle J (play back)'], ['shuttlek', 'Shuttle K (pause)'],
+              ['shuttlel', 'Shuttle L (play forward)'], ['moderange', 'Play mode: In→Out'],
+              ['modeall', 'Play mode: All Ranges'], ['modeclip', 'Play mode: Whole Clip'], ['trigger', 'Trigger (hold 1.5 s: arm Erase RAM & re-arm)'], ['live', 'Go Live'],
+              ['clearram', 'Erase All RAM (hold 1.5 s, then Confirm)'], ['delcine', 'Erase Selected Cine (hold 1.5 s, then Confirm)'],
+              ['confirm', 'Confirm Erase']];
+let ws, uuid, settings = {};
+function connectElgatoStreamDeckSocket(port, inUUID, registerEvent, info, actionInfo) {
+  uuid = inUUID;
+  const a = JSON.parse(actionInfo);
+  settings = (a.payload && a.payload.settings) || {};
+  ws = new WebSocket('ws://127.0.0.1:' + port);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ event: registerEvent, uuid }));
+    if (a.action.endsWith('.jog')) {
+      document.getElementById('cmdRow').style.display = 'none';
+      document.getElementById('note').textContent = 'Turn to step frames, push to play or pause. Phantom Control must be running on this Mac.';
+      return;
+    }
+    const sel = document.getElementById('cmd');
+    sel.innerHTML = CMDS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('');
+    sel.value = settings.cmd || 'playpause';
+    sel.onchange = () => { settings.cmd = sel.value; ws.send(JSON.stringify({ event: 'setSettings', context: uuid, payload: settings })); };
+  };
+}
+</script>
+</body>
+</html>

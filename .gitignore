@@ -19,3 +19,7 @@ WireSharkScrubs/
 *.webp
 # …except the app icon
 !AppIcon.png
+
+# Stream Deck plugin icons
+!StreamDeck/**/*.png
+build/
