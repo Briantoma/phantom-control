@@ -38,7 +38,7 @@ public final class DemoCamera {
             "mag": ["takes": "0", "progress": "0", "size": "1000000000", "used": "0", "state": "4", "protect": "0"],
             "video": ["system": "20", "play": ["fn": "0", "speed": "1", "step": "1", "live": "1", "cine": "1"],
                       "adj": ["gamma": "2.22", "toe": "1", "offset": "0", "flare": "0", "sat": "1", "hue": "0",
-                              "wbtemp": "5600", "gain": "1024"]],
+                              "wbtemp": "5600", "gain": "1"]],   // VEO-style float gain (1 = native); it reports wbtemp like a VEO
         ]
     }
 

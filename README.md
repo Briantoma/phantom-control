@@ -8,6 +8,10 @@ Windows-only tooling. Universal binary (Apple Silicon + Intel), macOS 14+.
 > Vision Research / AMETEK. *Phantom* is their trademark. The app speaks the camera's
 > standard Ethernet control protocol — it never touches firmware.
 
+![Phantom Control on the Mac: live view](docs/screenshots/mac-live.png)
+
+![Playback with two in/out ranges](docs/screenshots/mac-playback.png)
+
 ## What it does
 
 - **Full camera control** — resolution (incl. custom), frame rate, shutter angle,
@@ -69,13 +73,15 @@ Install: `cd StreamDeck && ditto -c -k --keepParent fr.oz-color.phantomcontrol.s
 then open the `.streamDeckPlugin` file. Test without hardware: click **Demo** in the app,
 then `node StreamDeck/test_plugin.js`.
 
-## iPad (Phantom Pad)
+## Phantom Control for iPad
 
-`iPad/` is a native iPad controller with no picture: watch the camera's SDI output. It sets frame rate, shutter angle, resolution and EI; records and triggers; plays on the SDI output with the three play modes, J/K/L, reverse and loop; marks in/out ranges; and saves them to the CineMag or as `.cine` files on the iPad (Files app, On My iPad › Phantom Pad). Type the camera's IP; "Demo camera" works without one.
+`iPad/` is Phantom Control for iPad, a native controller with no picture: watch the camera's SDI output. It sets frame rate, shutter angle, resolution and EI; records and triggers; plays on the SDI output with the three play modes, J/K/L, reverse and loop; marks in/out ranges; and saves them to the CineMag or as `.cine` files on the iPad (Files app, On My iPad › Phantom Control). Type the camera's IP; "Demo camera" works without one.
+
+<img src="docs/screenshots/ipad-live.png" width="49%" alt="iPad: live, ready to trigger"> <img src="docs/screenshots/ipad-playback.png" width="49%" alt="iPad: playback with a range">
 
 Used with the Mac at the same time, paste the Mac's remote address (`http://<mac-ip>:8989/<token>`) into Mac link: the Mac then holds the ranges and both sides see the same list. Ranges marked while the Mac is out of reach are added to the Mac's when the link comes back.
 
-Build: `cd iPad && xcodegen && open PhantomPad.xcodeproj` (needs [XcodeGen](https://github.com/yonaskolb/XcodeGen)). `tools/PadTest` checks the iPad model against the Mac app's demo camera without a simulator.
+Build: `cd iPad && xcodegen && open PhantomControl.xcodeproj` (needs [XcodeGen](https://github.com/yonaskolb/XcodeGen)). `tools/PadTest` checks the iPad model against the Mac app's demo camera without a simulator.
 
 ## Cameras it's been used with
 
